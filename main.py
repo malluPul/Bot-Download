@@ -1,17 +1,13 @@
-# main.py (V4.8 patched, limit removed)
-"""
-Patched full bot script.
-- Whitelist Management Panel.
-- Whitelisted users bypass protect_content (can forward files).
-- Auto-delete fix (bot manages deletion, not MongoDB TTL).
-- Pre-delete notification 1 hour before.
-- Short/long token handling.
-- CSV export endpoint.
-- No per-user file limit (unlimited downloads).
-"""
+        
+# ================================================================================
+#  Hollywood FILE SENDER / DOWNLOADER BOT  —  main.py  v6.0
+#  Dedicated entirely to Hollywood Database.
+# ================================================================================
 
 import os
 import re
+import io
+import csv
 import time
 import base64
 import hmac
@@ -21,7 +17,6 @@ import logging
 import sys
 import signal
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlparse, unquote
 
 from aiohttp import web
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -42,121 +37,142 @@ from pyrogram.types import (
     InlineKeyboardMarkup,
     InlineKeyboardButton
 )
-
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
 load_dotenv()
 
-logging.basicConfig(level=logging.INFO, format='[%(asctime)s - %(levelname)s] - %(message)s')
+logging.basicConfig(
+    level=logging.INFO,
+    format='[%(asctime)s - %(levelname)s] - %(message)s'
+)
 LOGGER = logging.getLogger(__name__)
 logging.getLogger("pyrogram").setLevel(logging.WARNING)
 
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CONFIGURATION
+# ─────────────────────────────────────────────────────────────────────────────
+
 class Config:
-    API_ID = int(os.environ.get("API_ID", 0))
-    API_HASH = os.environ.get("API_HASH", "")
+    API_ID    = int(os.environ.get("API_ID", 0))
+    API_HASH  = os.environ.get("API_HASH", "")
     BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 
     raw_admins = os.environ.get("ADMIN_IDS", "").strip()
-    if raw_admins:
-        ADMIN_IDS = [int(x.strip()) for x in re.split(r"[,\s]+", raw_admins) if x.strip()]
-    else:
-        ADMIN_IDS = []
+    ADMIN_IDS  = (
+        [int(x.strip()) for x in re.split(r"[,\s]+", raw_admins) if x.strip()]
+        if raw_admins else []
+    )
 
-    MONGO_URI = os.environ.get("MONGO_URI", "")
+    MONGO_URI      = os.environ.get("MONGO_URI", "")
     LOG_CHANNEL_ID = int(os.environ.get("LOG_CHANNEL_ID", 0))
-
-    KC_LINK_SECRET = os.environ.get("KC_LINK_SECRET", "KCS3cR3t_v4_d3f6a8b1e9c2a5d4e7f8b1a3c5e")
+    KC_LINK_SECRET = os.environ.get(
+        "KC_LINK_SECRET",
+        "6f9b2d41a7c48f3e8c1e94b2d0f7a9c8b3e1f62a9d4e7f1b2c3a4d5e6f708192"
+    )
 
     TOKEN_EXPIRY_SECONDS = int(os.environ.get("TOKEN_EXPIRY_SECONDS", 1800))
-    FILE_DELETE_HOURS = int(os.environ.get("FILE_DELETE_HOURS", 12))
+    FILE_DELETE_HOURS    = int(os.environ.get("FILE_DELETE_HOURS", 12))
 
-    WEBSITE_URL = os.environ.get("WEBSITE_URL", "https://www.keralacaptain.shop")
-    WEBSITE_BUTTON_TEXT = os.environ.get("WEBSITE_BUTTON_TEXT", "Download Movie")
+    # Hollywood specific website URL
+    WEBSITE_URL         = os.environ.get("WEBSITE_URL", "https://www.keralacaptain.shop")
+    WEBSITE_BUTTON_TEXT = os.environ.get("WEBSITE_BUTTON_TEXT", "🎬 Get Movis & wab series Link")
 
     PORT = int(os.environ.get("PORT", 8080))
 
-required = (Config.API_ID and Config.API_HASH and Config.BOT_TOKEN and Config.MONGO_URI and Config.LOG_CHANNEL_ID)
-if not required:
+
+if not all([Config.API_ID, Config.API_HASH, Config.BOT_TOKEN,
+            Config.MONGO_URI, Config.LOG_CHANNEL_ID]):
     LOGGER.critical("FATAL: Missing required environment variables.")
-    if Config.KC_LINK_SECRET == "KCS3cR3t_v4_d3f6a8b1e9c2a5d4e7f8b1a3c5e":
-        LOGGER.warning("WARNING: Using default KC_LINK_SECRET. Change it in environment.")
     sys.exit(1)
+
+if Config.KC_LINK_SECRET == "6f9b2d41a7c48f3e8c1e94b2d0f7a9c8b3e1f62a9d4e7f1b2c3a4d5e6f708192":
+    LOGGER.warning("WARNING: Using default KC_LINK_SECRET. Change it!")
+
 if not Config.ADMIN_IDS:
     LOGGER.warning("No ADMIN_IDS configured — admin commands will be disabled.")
 
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MONGODB SETUP - EXCLUSIVELY Hollywood
+# ─────────────────────────────────────────────────────────────────────────────
+
 try:
     db_client = AsyncIOMotorClient(Config.MONGO_URI)
-    try:
-        db = db_client.get_default_database()
-        if db is None:
-            raise Exception("No default DB found in URI")
-    except Exception:
-        parsed = urlparse(Config.MONGO_URI)
-        path = parsed.path or ""
-        if path.startswith("/"):
-            dbname = unquote(path[1:].split("/", 1)[0].split("?", 1)[0])
-            db = db_client[dbname] if dbname else db_client['KeralaCaptainBotDB']
-        else:
-            db = db_client['KeralaCaptainBotDB']
-    LOGGER.info(f"Connected to MongoDB: {db.name}")
+    
+    # Connect directly to the Hollywood Database
+    db = db_client["KeralaCaptainBotDB"]
+    LOGGER.info(f"Connected exclusively to DB: {db.name}")
+
 except Exception as e:
     LOGGER.critical(f"Could not connect to MongoDB: {e}", exc_info=True)
     sys.exit(1)
 
-media_collection = db['media']
-users_col = db['users']
-sent_files_log_col = db['sent_files_log']
-settings_col = db['bot_settings']
-conversations_col = db['conversations']
-issued_tokens_col = db['issued_tokens']
-temp_tokens_col = db['temp_tokens']
+# Map all collections to the Hollywood database
+media_collection   = db["media"]  # 
+users_col          = db["users"]
+sent_files_log_col = db["sent_files_log"]
+settings_col       = db["bot_settings"]
+conversations_col  = db["conversations"]
+issued_tokens_col  = db["issued_tokens"]
+temp_tokens_col    = db["temp_tokens"]
+download_stats_col = db["download_stats"] # 
 
-SETTINGS = {}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# BOT CLIENT
+# ─────────────────────────────────────────────────────────────────────────────
+
+SETTINGS: dict = {}
 
 bot = Client(
-    name="KeralaCaptainSenderV4_8",
+    name="HollywoodSenderBot",
     api_id=Config.API_ID,
     api_hash=Config.API_HASH,
-    bot_token=Config.BOT_TOKEN
+    bot_token=Config.BOT_TOKEN,
 )
 
 start_time = time.time()
 
+
+# ─────────────────────────────────────────────────────────────────────────────
+# DATABASE SETUP
+# ─────────────────────────────────────────────────────────────────────────────
+
 async def create_db_indices():
     try:
-        existing = [idx["name"] for idx in await issued_tokens_col.list_indexes().to_list(length=None)]
+        # issued_tokens
+        existing = [i["name"] for i in await issued_tokens_col.list_indexes().to_list(None)]
         if "hash_1" not in existing:
             await issued_tokens_col.create_index("hash", unique=True, name="hash_1")
 
-        existing = [idx["name"] for idx in await users_col.list_indexes().to_list(length=None)]
+        # users
+        existing = [i["name"] for i in await users_col.list_indexes().to_list(None)]
         if "limit_window_start_1" not in existing:
             await users_col.create_index("limit_window_start", name="limit_window_start_1")
         if "is_whitelisted_1" not in existing:
             await users_col.create_index("is_whitelisted", name="is_whitelisted_1")
 
-        existing_media_idx = await media_collection.list_indexes().to_list(length=None)
-        names = [idx["name"] for idx in existing_media_idx]
+        # media (Movies)
+        names = [i["name"] for i in await media_collection.list_indexes().to_list(None)]
         if "wp_post_id_1" not in names:
             await media_collection.create_index("wp_post_id", name="wp_post_id_1")
 
-        try:
-            sent_indexes = await sent_files_log_col.list_indexes().to_list(length=None)
-            for idx in sent_indexes:
-                if idx.get("key") == {"delete_at": 1} or idx.get("name") == "delete_at_1":
-                    if "expireAfterSeconds" in idx:
-                        await sent_files_log_col.drop_index(idx["name"])
-                        LOGGER.warning("Dropped TTL index on sent_files_log_col.")
-        except Exception as e:
-            LOGGER.warning(f"Could not inspect/drop TTL index on sent_files_log_col: {e}")
-
-        existing = [idx["name"] for idx in await temp_tokens_col.list_indexes().to_list(length=None)]
+        # temp_tokens TTL
+        existing = [i["name"] for i in await temp_tokens_col.list_indexes().to_list(None)]
         if "expiry_1" not in existing:
             await temp_tokens_col.create_index("expiry", expireAfterSeconds=0, name="expiry_1")
 
-        LOGGER.info("DB indices ensured.")
+        # download_stats: index on date for fast range queries
+        existing = [i["name"] for i in await download_stats_col.list_indexes().to_list(None)]
+        if "date_1" not in existing:
+            await download_stats_col.create_index("date", name="date_1")
+
+        LOGGER.info("DB indices ensured successfully.")
     except Exception as e:
         LOGGER.error(f"Error creating indices: {e}", exc_info=True)
+
 
 async def load_settings_from_db():
     global SETTINGS
@@ -173,31 +189,37 @@ async def load_settings_from_db():
                 "daily_limit": 5,
                 "file_delete_hours": Config.FILE_DELETE_HOURS,
                 "token_expiry_seconds": Config.TOKEN_EXPIRY_SECONDS,
-                "single_use_tokens": True
+                "single_use_tokens": True,
             }
             await settings_col.insert_one(default_settings)
             SETTINGS = default_settings
-        SETTINGS["file_delete_hours"] = Config.FILE_DELETE_HOURS
+        SETTINGS["file_delete_hours"]    = Config.FILE_DELETE_HOURS
         SETTINGS["token_expiry_seconds"] = Config.TOKEN_EXPIRY_SECONDS
-        LOGGER.info("Settings loaded.")
+        LOGGER.info("Bot Settings loaded.")
     except Exception as e:
         LOGGER.error(f"Could not load settings: {e}", exc_info=True)
         SETTINGS.update({
-            "force_sub_enabled": False,
-            "force_sub_channel_id": 0,
-            "protect_content_enabled": True,
-            "daily_limit": 5,
+            "force_sub_enabled": False, "force_sub_channel_id": 0,
+            "protect_content_enabled": True, "daily_limit": 5,
             "file_delete_hours": Config.FILE_DELETE_HOURS,
             "token_expiry_seconds": Config.TOKEN_EXPIRY_SECONDS,
-            "single_use_tokens": True
+            "single_use_tokens": True,
         })
+
 
 async def update_db_setting(key: str, value):
     SETTINGS[key] = value
     try:
-        await settings_col.update_one({"_id": "bot_config"}, {"$set": {key: value}}, upsert=True)
+        await settings_col.update_one(
+            {"_id": "bot_config"}, {"$set": {key: value}}, upsert=True
+        )
     except Exception as e:
         LOGGER.error(f"Failed to update setting {key}: {e}", exc_info=True)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# USER HELPERS
+# ─────────────────────────────────────────────────────────────────────────────
 
 async def get_user_data(user_id: int):
     user_data = await users_col.find_one({"_id": user_id})
@@ -208,14 +230,15 @@ async def get_user_data(user_id: int):
             "daily_file_count": 0,
             "limit_window_start": None,
             "is_banned": False,
-            "is_whitelisted": False
+            "is_whitelisted": False,
         }
         try:
             await users_col.insert_one(new_user)
             user_data = new_user
         except Exception:
-            user_data = await users_col.find_one({"_id": user_id})
+            user_data = await users_col.find_one({"_id": user_id}) or new_user
     return user_data
+
 
 async def update_user_data(user_id: int, update_query: dict):
     try:
@@ -223,18 +246,23 @@ async def update_user_data(user_id: int, update_query: dict):
     except Exception as e:
         LOGGER.error(f"Failed to update user {user_id}: {e}", exc_info=True)
 
+
 async def get_total_users_count():
     try:
         return await users_col.count_documents({})
     except Exception:
         return 0
 
+
 async def get_today_users_count():
     try:
-        today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        today = datetime.now(timezone.utc).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
         return await users_col.count_documents({"join_date": {"$gte": today}})
     except Exception:
         return 0
+
 
 async def get_banned_users_count():
     try:
@@ -242,12 +270,74 @@ async def get_banned_users_count():
     except Exception:
         return 0
 
+
 async def get_all_user_ids():
     cursor = users_col.find({"is_banned": False}, {"_id": 1})
     return [doc["_id"] async for doc in cursor]
 
+
+# ─────────────────────────────────────────────────────────────────────────────
+# PERSISTENT DOWNLOAD STATS
+# ─────────────────────────────────────────────────────────────────────────────
+
+async def record_download_stat(user_id: int, file_name: str, post_id: int | None):
+    """Record one download event. Used by stats panel."""
+    try:
+        now = datetime.now(timezone.utc)
+        await download_stats_col.insert_one({
+            "user_id":   user_id,
+            "file_name": file_name or "unknown",
+            "post_id":   post_id,
+            "date":      now,
+            "date_day":  now.strftime("%Y-%m-%d"),
+        })
+    except Exception as e:
+        LOGGER.error(f"record_download_stat error: {e}")
+
+
+async def get_stats_for_period(start: datetime, end: datetime | None = None) -> dict:
+    """Return download stats for a given time range."""
+    match = {"date": {"$gte": start}}
+    if end:
+        match["date"]["$lt"] = end
+
+    count = await download_stats_col.count_documents(match)
+
+    # Top file in period
+    top_file_pipe = [
+        {"$match": match},
+        {"$group": {"_id": "$file_name", "count": {"$sum": 1}}},
+        {"$sort": {"count": -1}},
+        {"$limit": 1},
+    ]
+    top_files = await download_stats_col.aggregate(top_file_pipe).to_list(1)
+
+    # Top user in period
+    top_user_pipe = [
+        {"$match": match},
+        {"$group": {"_id": "$user_id", "count": {"$sum": 1}}},
+        {"$sort": {"count": -1}},
+        {"$limit": 1},
+    ]
+    top_users = await download_stats_col.aggregate(top_user_pipe).to_list(1)
+
+    return {
+        "count":          count,
+        "top_file":       top_files[0]["_id"]    if top_files else "—",
+        "top_file_count": top_files[0]["count"]  if top_files else 0,
+        "top_user":       top_users[0]["_id"]    if top_users else "—",
+        "top_user_count": top_users[0]["count"]  if top_users else 0,
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CONVERSATION HELPERS
+# ─────────────────────────────────────────────────────────────────────────────
+
 async def set_admin_conv(chat_id, stage):
-    await conversations_col.update_one({"_id": chat_id}, {"$set": {"stage": stage}}, upsert=True)
+    await conversations_col.update_one(
+        {"_id": chat_id}, {"$set": {"stage": stage}}, upsert=True
+    )
 
 async def get_admin_conv(chat_id):
     return await conversations_col.find_one({"_id": chat_id})
@@ -255,42 +345,67 @@ async def get_admin_conv(chat_id):
 async def clear_admin_conv(chat_id):
     await conversations_col.delete_one({"_id": chat_id})
 
-async def get_media_by_post_id(post_id: int):
-    try:
-        return await media_collection.find_one({"wp_post_id": post_id})
-    except Exception as e:
-        LOGGER.error(f"Error fetching media by post_id {post_id}: {e}", exc_info=True)
-        return None
 
-async def update_media_links_in_db(post_id: int, new_message_ids, stream_link: str):
+# ─────────────────────────────────────────────────────────────────────────────
+# MEDIA / FILE-ID LOOKUP (Hollywood ONLY)
+# ─────────────────────────────────────────────────────────────────────────────
+
+async def get_media_by_post_id(post_id: int):
+    """Search only in Hollywood database."""
     try:
-        await media_collection.update_one({"wp_post_id": post_id}, {"$set": {"message_ids": new_message_ids, "stream_link": stream_link}})
-        LOGGER.info(f"Updated media links for post {post_id}")
+        doc = await media_collection.find_one({"wp_post_id": post_id})
+        if doc:
+            return doc, "Hollywood"
+        return None, None
     except Exception as e:
-        LOGGER.error(f"Failed to update media links for post {post_id}: {e}", exc_info=True)
+        LOGGER.error(f"get_media_by_post_id {post_id}: {e}", exc_info=True)
+        return None, None
+
+
+async def update_media_links_in_db(post_id: int, new_message_ids, stream_link: str = ""):
+    """Update message IDs in the Hollywood collection."""
+    try:
+        await media_collection.update_one(
+            {"wp_post_id": post_id},
+            {"$set": {"message_ids": new_message_ids}},
+        )
+        LOGGER.info(f"Updated media links for post {post_id} in Hollywood DB")
+    except Exception as e:
+        LOGGER.error(f"update_media_links_in_db {post_id}: {e}", exc_info=True)
+
 
 async def get_post_id_from_msg_id(msg_id: int):
+    """Search only in the Hollywood collection."""
     try:
-        doc = await media_collection.find_one({"message_ids": {"$elemMatch": {"id": msg_id}}})
-        if doc:
-            return doc.get('wp_post_id')
+        # Hollywood typically uses a dictionary for qualities
         cursor = media_collection.find({})
         async for document in cursor:
-            message_ids_data = document.get('message_ids', {})
-            if isinstance(message_ids_data, dict):
-                for v in message_ids_data.values():
-                    if isinstance(v, int) and v == msg_id:
-                        return document.get('wp_post_id')
-                    if isinstance(v, dict) and v.get('id') == msg_id:
-                        return document.get('wp_post_id')
-            elif isinstance(message_ids_data, list):
-                for item in message_ids_data:
-                    if isinstance(item, dict) and item.get('id') == msg_id:
-                        return document.get('wp_post_id')
+            qualities = document.get("qualities", {})
+            if isinstance(qualities, dict):
+                if msg_id in qualities.values():
+                    return document.get("wp_post_id")
+            
+            # Fallback format for safety
+            mid = document.get("message_ids", {})
+            if isinstance(mid, dict):
+                for v in mid.values():
+                    cid = v if isinstance(v, int) else (v.get("id") if isinstance(v, dict) else None)
+                    if cid == msg_id:
+                        return document.get("wp_post_id")
+            elif isinstance(mid, list):
+                for item in mid:
+                    if isinstance(item, dict) and item.get("id") == msg_id:
+                        return document.get("wp_post_id")
+
         return None
     except Exception as e:
-        LOGGER.error(f"Error searching for post_id from msg_id {msg_id}: {e}", exc_info=True)
+        LOGGER.error(f"get_post_id_from_msg_id {msg_id}: {e}", exc_info=True)
         return None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# TOKEN HELPERS
+# ─────────────────────────────────────────────────────────────────────────────
 
 def _base64url_decode(s: str) -> bytes:
     padding = "=" * (-len(s) % 4)
@@ -309,6 +424,7 @@ def parse_token_raw(token_b64: str):
     except Exception as e:
         return None, str(e)
 
+
 async def verify_token_basic(token_b64: str, expected_bot_username: str):
     if not token_b64:
         return None, None
@@ -318,23 +434,18 @@ async def verify_token_basic(token_b64: str, expected_bot_username: str):
         return None, None
     try:
         if ":" not in token_raw:
-            LOGGER.warning("Token raw malformed (no ':').")
             return None, None
         payload, sig_from_token = token_raw.rsplit(":", 1)
-        expected_sig = compute_expected_hmac(payload)
-        if not hmac.compare_digest(expected_sig, sig_from_token):
+        if not hmac.compare_digest(compute_expected_hmac(payload), sig_from_token):
             LOGGER.warning("Invalid token signature.")
             return None, None
         parts = payload.split(":", 3)
         if len(parts) != 4:
-            LOGGER.warning("Token payload parts != 4")
             return None, None
         msg_id_s, expiry_s, bot_username, nonce = parts
         if bot_username.lower() != expected_bot_username.lower():
-            LOGGER.warning(f"Token intended for different bot: {bot_username} != {expected_bot_username}")
             return None, None
-        expiry_ts = int(expiry_s)
-        if time.time() > expiry_ts:
+        if time.time() > int(expiry_s):
             LOGGER.warning(f"Expired token for msg {msg_id_s}.")
             return None, None
         return int(msg_id_s), token_raw
@@ -342,51 +453,45 @@ async def verify_token_basic(token_b64: str, expected_bot_username: str):
         LOGGER.error(f"Token verification error: {e}", exc_info=True)
         return None, None
 
+
 async def kc_generate_short_id(length=9):
-    alphabet = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
-    max_val = len(alphabet) - 1
-    try:
-        b_bytes = os.urandom(length)
-    except NotImplementedError:
-        b_bytes = str(time.time()).encode() + os.urandom(length)
-    result = ''
-    for i in range(length):
-        char_ord = b_bytes[i] if i < len(b_bytes) else (b_bytes[i % len(b_bytes)] + i) % 256
-        result += alphabet[char_ord % (max_val + 1)]
-    return result
+    alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    b_bytes = os.urandom(length)
+    return "".join(alphabet[b % len(alphabet)] for b in b_bytes)
 
-async def create_short_token_for_msg(message_id: int, bot_username: str, signature: str, post_id: int | None = None) -> (str | None):
+
+async def create_short_token_for_msg(
+    message_id: int, bot_username: str, signature: str, post_id: int | None = None
+) -> str | None:
     expiry_seconds = SETTINGS.get("token_expiry_seconds", Config.TOKEN_EXPIRY_SECONDS)
-    expiry_ts = int(time.time() + expiry_seconds)
-    expiry_dt = datetime.fromtimestamp(expiry_ts, timezone.utc)
-    nonce = hashlib.sha256(os.urandom(16)).hexdigest()[:16]
+    expiry_ts  = int(time.time() + expiry_seconds)
+    expiry_dt  = datetime.fromtimestamp(expiry_ts, timezone.utc)
+    nonce      = hashlib.sha256(os.urandom(16)).hexdigest()[:16]
 
-    attempts = 0
-    short_id = None
-    while attempts < 5:
+    for _ in range(5):
         short_id = await kc_generate_short_id()
         doc = {
-            '_id': short_id,
-            'message_id': message_id,
-            'expiry': expiry_dt,
-            'expiry_ts': expiry_ts,
-            'bot': bot_username,
-            'nonce': nonce,
-            'signature': signature,
-            'created_at': datetime.now(timezone.utc),
-            'post_id': post_id
+            "_id":        short_id,
+            "message_id": message_id,
+            "expiry":     expiry_dt,
+            "expiry_ts":  expiry_ts,
+            "bot":        bot_username,
+            "nonce":      nonce,
+            "signature":  signature,
+            "created_at": datetime.now(timezone.utc),
+            "post_id":    post_id,
         }
         try:
             await temp_tokens_col.insert_one(doc)
             return short_id
         except DuplicateKeyError:
-            attempts += 1
             await asyncio.sleep(0.01)
         except Exception as e:
             LOGGER.error(f"API Token Insert Failed: {e}", exc_info=True)
             return None
     LOGGER.error("Failed to generate unique short_id after 5 attempts.")
     return None
+
 
 async def resolve_short_token(short_id: str, expected_bot_username: str):
     try:
@@ -395,116 +500,72 @@ async def resolve_short_token(short_id: str, expected_bot_username: str):
             return None
         bot_for = doc.get("bot")
         if bot_for and bot_for.lower() != expected_bot_username.lower():
-            LOGGER.warning(f"Short token bot mismatch: {bot_for} != {expected_bot_username}")
+            LOGGER.warning(f"Short token bot mismatch.")
             return None
         expiry_ts = doc.get("expiry_ts")
-        if expiry_ts:
-            if time.time() > int(expiry_ts):
-                LOGGER.warning("Short token expired (by expiry_ts).")
-                return None
+        if expiry_ts and time.time() > int(expiry_ts):
+            LOGGER.warning("Short token expired.")
+            return None
         return doc
     except Exception as e:
-        LOGGER.error(f"Error resolving short token {short_id}: {e}", exc_info=True)
+        LOGGER.error(f"resolve_short_token {short_id}: {e}", exc_info=True)
         return None
+
 
 async def claim_and_delete_short_token(short_id: str, user_id: int):
     try:
-        doc = await temp_tokens_col.find_one_and_delete({"_id": short_id})
-        return doc
+        return await temp_tokens_col.find_one_and_delete({"_id": short_id})
     except Exception as e:
-        LOGGER.error(f"Error claiming short token {short_id}: {e}", exc_info=True)
+        LOGGER.error(f"claim_and_delete_short_token {short_id}: {e}", exc_info=True)
         return None
 
+
 async def refresh_file_reference(bot_client: Client, expired_msg_id: int):
-    LOGGER.warning(f"Attempting refresh for expired msg {expired_msg_id}")
+    LOGGER.warning(f"Refreshing expired msg {expired_msg_id}")
     try:
         post_id = await get_post_id_from_msg_id(expired_msg_id)
         if not post_id:
-            LOGGER.error(f"No post_id found for {expired_msg_id}")
+            LOGGER.error(f"No post_id for {expired_msg_id}")
             return
-        try:
-            original_msg = await bot_client.get_messages(Config.LOG_CHANNEL_ID, expired_msg_id)
-        except Exception as e:
-            LOGGER.error(f"Could not get original message {expired_msg_id}: {e}", exc_info=True)
-            return
+        original_msg = await bot_client.get_messages(Config.LOG_CHANNEL_ID, expired_msg_id)
         if not original_msg:
-            LOGGER.error("Original message missing.")
             return
-        try:
-            refreshed = await original_msg.forward(Config.LOG_CHANNEL_ID)
-        except Exception as e:
-            LOGGER.error(f"Forward failed during refresh: {e}", exc_info=True)
-            return
+        refreshed = await original_msg.forward(Config.LOG_CHANNEL_ID)
         new_msg_id = refreshed.id
-        LOGGER.info(f"Refreshed message: {expired_msg_id} -> {new_msg_id}")
-        media_doc = await get_media_by_post_id(post_id)
+        LOGGER.info(f"Refreshed: {expired_msg_id} → {new_msg_id}")
+        media_doc, source = await get_media_by_post_id(post_id)
         if not media_doc:
-            LOGGER.error(f"No media doc for post {post_id}")
             return
-        old_qualities = media_doc.get('message_ids', {})
-        found_and_updated = False
-        new_qualities = None
-        if isinstance(old_qualities, list):
-            new_qualities = []
-            for item in old_qualities:
-                new_item = item.copy()
-                if new_item.get('id') == expired_msg_id:
-                    new_item['id'] = new_msg_id
-                    found_and_updated = True
-                new_qualities.append(new_item)
-        elif isinstance(old_qualities, dict):
-            new_qualities = old_qualities.copy()
-            for quality, identifier in old_qualities.items():
-                current_id = identifier if isinstance(identifier, int) else identifier.get('id')
-                if current_id == expired_msg_id:
-                    new_qualities[quality] = new_msg_id if isinstance(identifier, int) else {**identifier, 'id': new_msg_id}
-                    found_and_updated = True
+        old_q = media_doc.get("message_ids", {}) or media_doc.get("qualities", {})
+        new_q = None
+        found = False
+        if isinstance(old_q, list):
+            new_q = []
+            for item in old_q:
+                ni = item.copy()
+                if ni.get("id") == expired_msg_id:
+                    ni["id"] = new_msg_id
+                    found = True
+                new_q.append(ni)
+        elif isinstance(old_q, dict):
+            new_q = old_q.copy()
+            for k, v in old_q.items():
+                cid = v if isinstance(v, int) else (v.get("id") if isinstance(v, dict) else None)
+                if cid == expired_msg_id:
+                    new_q[k] = new_msg_id if isinstance(v, int) else {**v, "id": new_msg_id}
+                    found = True
                     break
-        else:
-            new_qualities = old_qualities
-        if found_and_updated:
-            await update_media_links_in_db(post_id, new_qualities, media_doc.get('stream_link', ''))
+        if found:
+            await update_media_links_in_db(post_id, new_q, media_doc.get("stream_link", ""))
     except Exception as e:
         LOGGER.critical(f"Unhandled error during refresh: {e}", exc_info=True)
 
-def get_main_admin_keyboard():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📊 Statistics", callback_data="admin_stats")],
-        [InlineKeyboardButton("⚙️ Settings", callback_data="admin_settings")],
-        [InlineKeyboardButton("📣 Broadcast", callback_data="admin_broadcast")],
-        [InlineKeyboardButton("🚫 Ban User", callback_data="admin_ban"),
-         InlineKeyboardButton("✅ Unban User", callback_data="admin_unban")]
-    ])
 
-def get_settings_keyboard():
-    fsub_status = "✅ ON" if SETTINGS.get("force_sub_enabled") else "❌ OFF"
-    protect_status = "✅ ON" if SETTINGS.get("protect_content_enabled") else "❌ OFF"
-    single_use_status = "✅ ON" if SETTINGS.get("single_use_tokens", True) else "❌ OFF"
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton(f"Force Subscribe: {fsub_status}", callback_data="admin_toggle_fsub")],
-        [InlineKeyboardButton(f"Protect Content: {protect_status}", callback_data="admin_toggle_protect")],
-        [InlineKeyboardButton(f"Single-Use Tokens: {single_use_status}", callback_data="admin_toggle_single_use")],
-        [InlineKeyboardButton("Manage Whitelist ➡️", callback_data="admin_whitelist_menu")],
-        [InlineKeyboardButton(f"Delete Time: {SETTINGS.get('file_delete_hours', Config.FILE_DELETE_HOURS)}h", callback_data="admin_set_delete_time")],
-        [InlineKeyboardButton("Set Channel (username or -100..ID)", callback_data="admin_set_fsub_channel")],
-        [InlineKeyboardButton("⬅️ Back to Admin", callback_data="admin_main_menu")]
-    ])
+# ─────────────────────────────────────────────────────────────────────────────
+# FORCE SUBSCRIBE
+# ─────────────────────────────────────────────────────────────────────────────
 
-def get_whitelist_keyboard():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("➕ Add User", callback_data="admin_wl_add"),
-         InlineKeyboardButton("❌ Remove User", callback_data="admin_wl_remove")],
-        [InlineKeyboardButton("🔍 Check User", callback_data="admin_wl_check"),
-         InlineKeyboardButton("📊 Total Users", callback_data="admin_wl_total")],
-        [InlineKeyboardButton("⬅️ Back to Settings", callback_data="admin_settings")]
-    ])
-
-def get_force_sub_button(channel_ref):
-    return InlineKeyboardMarkup(
-        [[InlineKeyboardButton("🔔 Join our official channel to receive downloads", url=channel_ref)]]
-    )
-
-async def check_force_sub(user_id: int):
+async def check_force_sub(user_id: int) -> bool:
     fsub_channel = SETTINGS.get("force_sub_channel_id", 0)
     if not SETTINGS.get("force_sub_enabled") or not fsub_channel:
         return True
@@ -514,11 +575,151 @@ async def check_force_sub(user_id: int):
     except UserNotParticipant:
         return False
     except RPCError as e:
-        LOGGER.error(f"Error checking force sub: {e}", exc_info=True)
+        LOGGER.error(f"check_force_sub: {e}", exc_info=True)
         return False
     except Exception as e:
-        LOGGER.error(f"Unexpected error in check_force_sub: {e}", exc_info=True)
+        LOGGER.error(f"check_force_sub unexpected: {e}", exc_info=True)
         return False
+
+
+def build_fsub_keyboard(invite_url: str) -> InlineKeyboardMarkup:
+    """Buttons updated as per user request"""
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅Join Channel✅", url=invite_url)],
+        [InlineKeyboardButton("♻️try again ♻️", callback_data="fsub_try_again")],
+    ])
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# SENT FILE LOGGING
+# ─────────────────────────────────────────────────────────────────────────────
+
+async def log_sent_file_for_deletion(
+    user_id: int, message_obj: Message,
+    original_message_id: int, post_id: int | None = None,
+    file_name: str | None = None,
+):
+    try:
+        delete_hours = SETTINGS.get("file_delete_hours", Config.FILE_DELETE_HOURS)
+        delete_at    = datetime.now(timezone.utc) + timedelta(hours=delete_hours)
+
+        if not file_name:
+            if getattr(message_obj, "document", None):
+                file_name = getattr(message_obj.document, "file_name", None)
+            if not file_name and message_obj.caption:
+                file_name = message_obj.caption.strip().split("\n", 1)[0][:200]
+            file_name = file_name or "your file"
+
+        await sent_files_log_col.insert_one({
+            "user_id":                user_id,
+            "telegram_message_id":    message_obj.id,
+            "log_channel_message_id": original_message_id,
+            "file_name":              file_name,
+            "sent_at":                datetime.now(timezone.utc),
+            "delete_at":              delete_at,
+            "post_id":                post_id,
+        })
+
+        await record_download_stat(user_id, file_name, post_id)
+
+    except Exception as e:
+        LOGGER.error(f"log_sent_file_for_deletion: {e}", exc_info=True)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# AUTO-DELETE TASK 
+# ─────────────────────────────────────────────────────────────────────────────
+
+async def auto_delete_task():
+    await asyncio.sleep(60)
+    LOGGER.info("Auto-delete task started.")
+    while True:
+        try:
+            now_utc          = datetime.now(timezone.utc)
+            one_hour_later   = now_utc + timedelta(hours=1)
+
+            # ── 1-hour pre-delete notification ────────────────────────────────
+            cursor_notify = sent_files_log_col.find({
+                "delete_at":              {"$lte": one_hour_later, "$gt": now_utc},
+                "notified_before_delete": {"$ne": True},
+            })
+            async for record in cursor_notify:
+                try:
+                    prev = await sent_files_log_col.find_one_and_update(
+                        {"_id": record["_id"], "notified_before_delete": {"$ne": True}},
+                        {"$set": {"notified_before_delete": True}},
+                        return_document=ReturnDocument.BEFORE,
+                    )
+                except Exception:
+                    prev = None
+                if not prev:
+                    continue
+
+                uid       = record.get("user_id")
+                fname     = record.get("file_name", "your file")
+                
+                # Short message with the new URL
+                remind_msg = (
+                    f"⏰ <b>1 hour left!</b> <i>{fname}</i> will be deleted soon.\n"
+                    f"Download now 👉 {Config.WEBSITE_URL}"
+                )
+                try:
+                    await bot.send_message(uid, remind_msg, parse_mode=enums.ParseMode.HTML)
+                except Exception:
+                    pass
+
+            # ── Delete expired files ──────────────────────────────────────────
+            cursor = sent_files_log_col.find({"delete_at": {"$lte": now_utc}})
+            async for record in cursor:
+                uid    = record.get("user_id")
+                tmsg   = record.get("telegram_message_id")
+                fname  = record.get("file_name", "your file")
+
+                # Delete from user's Telegram chat
+                try:
+                    await bot.delete_messages(chat_id=uid, message_ids=tmsg)
+                except (UserIsBlocked, PeerIdInvalid, MessageNotModified):
+                    pass
+                except Exception as e:
+                    LOGGER.error(f"Delete msg {tmsg} for {uid}: {e}", exc_info=True)
+
+                # Short expiry notification with new website link
+                expiry_msg = (
+                    f"🗑 <b>File Deleted</b>\n\n"
+                    f"<i>{fname}</i> has been removed due to copyright.\n\n"
+                    f"🎬 Get a fresh download link:\n{Config.WEBSITE_URL}"
+                )
+                try:
+                    await bot.send_message(
+                        uid, expiry_msg,
+                        parse_mode=enums.ParseMode.HTML,
+                        reply_markup=InlineKeyboardMarkup([
+                            [InlineKeyboardButton(
+                                Config.WEBSITE_BUTTON_TEXT,
+                                url=Config.WEBSITE_URL
+                            )]
+                        ]),
+                    )
+                except (UserIsBlocked, PeerIdInvalid):
+                    pass
+                except Exception as e:
+                    LOGGER.error(f"Expiry notification to {uid}: {e}", exc_info=True)
+
+                # Remove log record
+                try:
+                    await sent_files_log_col.delete_one({"_id": record["_id"]})
+                except Exception as e:
+                    LOGGER.error(f"Delete sent_files_log record: {e}", exc_info=True)
+
+        except Exception as e:
+            LOGGER.critical(f"auto_delete_task loop error: {e}", exc_info=True)
+
+        await asyncio.sleep(60)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# COMMANDS
+# ─────────────────────────────────────────────────────────────────────────────
 
 _START_RE = re.compile(r'^/start(?:@[\w_]+)?(?:[ =])?(.+)?$', flags=re.IGNORECASE)
 
@@ -527,232 +728,331 @@ async def start_command_handler(client: Client, message: Message):
     user_id = message.from_user.id
 
     if user_id in Config.ADMIN_IDS:
-        text = (message.text or "").strip()
-        m = _START_RE.match(text)
-        token_group = m.group(1) if m else None
-        if not token_group:
+        m = _START_RE.match((message.text or "").strip())
+        if not (m and m.group(1)):
             await admin_panel_handler(client, message)
             return
-        LOGGER.info(f"Admin {user_id} is testing a start token...")
 
     user_data = await get_user_data(user_id)
     if user_data.get("is_banned", False):
-        await message.reply_text("<b>❌ You are banned from using this bot.</b>", parse_mode=enums.ParseMode.HTML)
+        await message.reply_text(
+            "❌ <b>You are banned from using this bot.</b>",
+            parse_mode=enums.ParseMode.HTML,
+        )
         return
 
-    LOGGER.info(f"[START] from={user_id} text={message.text!r} date={message.date}")
+    LOGGER.info(f"[START] user={user_id} text={message.text!r}")
 
     token = None
-    text = (message.text or "").strip()
-    m = _START_RE.match(text)
-    if m:
-        token_group = m.group(1)
-        if token_group:
-            token = token_group.strip()
+    text  = (message.text or "").strip()
+    m     = _START_RE.match(text)
+    if m and m.group(1):
+        token = m.group(1).strip()
     if not token:
-        try:
-            if message.entities:
-                for ent in message.entities:
-                    if ent.type == "bot_command":
-                        start = ent.offset + ent.length
-                        rest = text[start:].strip()
-                        if rest:
-                            token = rest
-                            break
-        except Exception:
-            pass
-
-    if not token:
-        welcome_text = (
-            "<b>👋 Welcome!</b>\n\n"
-            "To receive downloads, please visit our website and click the download button.\n"
-            f"Website: <b>{Config.WEBSITE_URL}</b>"
-        )
         await message.reply_text(
-            welcome_text,
-            reply_markup=InlineKeyboardMarkup(
-                [[InlineKeyboardButton(Config.WEBSITE_BUTTON_TEXT, url=Config.WEBSITE_URL)]]
-            ),
-            parse_mode=enums.ParseMode.HTML
+            "👋 <b>Welcome!</b>\n\n"
+            "Visit our website to find movies and click the download button.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton(Config.WEBSITE_BUTTON_TEXT, url=Config.WEBSITE_URL)]
+            ]),
+            parse_mode=enums.ParseMode.HTML,
         )
         return
 
-    is_short = bool(re.fullmatch(r'[A-Za-z0-9]{4,20}', token))
-    bot_info = await bot.get_me()
-    bot_username = bot_info.username or ""
-
-    msg_id_to_send = None
-    token_raw_for_claim = None
-    post_id_for_logging = None
+    is_short           = bool(re.fullmatch(r'[A-Za-z0-9]{4,20}', token))
+    bot_info           = await bot.get_me()
+    bot_username       = bot_info.username or ""
+    msg_id_to_send     = None
+    token_raw_claim    = None
+    post_id_for_log    = None
 
     if is_short:
         doc = await resolve_short_token(token, bot_username)
         if not doc:
             await message.reply_text(
-                "<b>⏳ Link expired or invalid.</b>\n\nThis download link has expired or cannot be used. Please go back to the website to get a new link.",
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(Config.WEBSITE_BUTTON_TEXT, url=Config.WEBSITE_URL)]]),
-                parse_mode=enums.ParseMode.HTML
+                "⏳ <b>Link expired.</b>\n\nGet a fresh link from the website.",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton(Config.WEBSITE_BUTTON_TEXT, url=Config.WEBSITE_URL)]
+                ]),
+                parse_mode=enums.ParseMode.HTML,
             )
             return
-        msg_id_to_send = int(doc.get("message_id"))
-        token_raw_for_claim = token
-        post_id_for_logging = doc.get('post_id')
+        msg_id_to_send  = int(doc.get("message_id"))
+        token_raw_claim = token
+        post_id_for_log = doc.get("post_id")
     else:
         msg_id_to_send, legacy_raw = await verify_token_basic(token, bot_username)
         if not msg_id_to_send:
             await message.reply_text(
-                "<b>⏳ Link expired or invalid.</b>\n\nThis download link has expired or cannot be used. Please go back to the website to get a new link.",
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(Config.WEBSITE_BUTTON_TEXT, url=Config.WEBSITE_URL)]]),
-                parse_mode=enums.ParseMode.HTML
+                "⏳ <b>Link expired.</b>\n\nGet a fresh link from the website.",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton(Config.WEBSITE_BUTTON_TEXT, url=Config.WEBSITE_URL)]
+                ]),
+                parse_mode=enums.ParseMode.HTML,
             )
             return
-        token_raw_for_claim = legacy_raw
+        token_raw_claim = legacy_raw
 
-    LOGGER.info(f"Resolved msg id to send: {msg_id_to_send} (post_id={post_id_for_logging})")
-
+    # ── Force Subscribe check ─────────────────────────────────────────────────
     if SETTINGS.get("force_sub_enabled"):
         is_joined = await check_force_sub(user_id)
         if not is_joined:
             fsub_channel = SETTINGS.get("force_sub_channel_id")
-            invite_url = None
+            invite_url   = Config.WEBSITE_URL
             try:
                 if isinstance(fsub_channel, str) and fsub_channel.startswith("@"):
                     invite_url = f"https://t.me/{fsub_channel.lstrip('@')}"
                 else:
-                    channel_obj = await client.get_chat(fsub_channel)
-                    if getattr(channel_obj, "invite_link", None):
-                        invite_url = channel_obj.invite_link
-                    elif getattr(channel_obj, "username", None):
-                        invite_url = f"https://t.me/{channel_obj.username}"
-                if not invite_url:
-                    invite_url = Config.WEBSITE_URL
+                    ch = await client.get_chat(fsub_channel)
+                    invite_url = (
+                        ch.invite_link
+                        or (f"https://t.me/{ch.username}" if ch.username else Config.WEBSITE_URL)
+                    )
             except Exception as e:
-                LOGGER.error(f"Could not build invite for force-sub: {e}", exc_info=True)
-                invite_url = Config.WEBSITE_URL
+                LOGGER.error(f"build_invite: {e}")
+
+            # Save the pending token so Try Again can resume
+            await conversations_col.update_one(
+                {"_id": user_id},
+                {"$set": {"pending_token": token, "pending_is_short": is_short}},
+                upsert=True,
+            )
+
             await message.reply_text(
-                "<b>🔔 Subscription Required</b>\n\nYou must join our channel to receive downloads. Please join and then click the link again.",
-                reply_markup=get_force_sub_button(invite_url),
-                parse_mode=enums.ParseMode.HTML
+                "🔔 <b>Join Required</b>\n\n"
+                "Please join our channel to download movies.\n",
+                reply_markup=build_fsub_keyboard(invite_url),
+                parse_mode=enums.ParseMode.HTML,
             )
             return
 
-    status_msg = await message.reply_text("<b>✅ Link verified. Sending file, please wait...</b>", parse_mode=enums.ParseMode.HTML)
+    await _send_file_to_user(
+        client, message, user_id, user_data,
+        msg_id_to_send, token_raw_claim, is_short, post_id_for_log,
+    )
+
+
+@bot.on_callback_query(filters.regex("^fsub_try_again$"))
+async def fsub_try_again(client: Client, cb: CallbackQuery):
+    await cb.answer()
+    user_id   = cb.from_user.id
+    user_data = await get_user_data(user_id)
+
+    if user_data.get("is_banned"):
+        return await cb.answer("You are banned.", show_alert=True)
+
+    is_joined = await check_force_sub(user_id)
+    if not is_joined:
+        return await cb.answer(
+            "❌ You haven't joined the channel yet!", show_alert=True
+        )
+
+    conv_doc = await conversations_col.find_one({"_id": user_id})
+    token    = conv_doc.get("pending_token") if conv_doc else None
+    is_short = conv_doc.get("pending_is_short", True) if conv_doc else True
+
+    if not token:
+        try:
+            await cb.message.edit_text(
+                "✅ You have joined! Please use the download link from the website again.",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton(Config.WEBSITE_BUTTON_TEXT, url=Config.WEBSITE_URL)]
+                ]),
+            )
+        except Exception:
+            pass
+        return
+
+    await conversations_col.update_one(
+        {"_id": user_id},
+        {"$unset": {"pending_token": "", "pending_is_short": ""}},
+    )
+
+    bot_info     = await bot.get_me()
+    bot_username = bot_info.username or ""
+
+    msg_id_to_send  = None
+    token_raw_claim = None
+    post_id_for_log = None
+
+    if is_short:
+        doc = await resolve_short_token(token, bot_username)
+        if not doc:
+            try:
+                await cb.message.edit_text(
+                    "⏳ <b>Link expired.</b> Get a fresh one from the website.",
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton(Config.WEBSITE_BUTTON_TEXT, url=Config.WEBSITE_URL)]
+                    ]),
+                )
+            except Exception:
+                pass
+            return
+        msg_id_to_send  = int(doc.get("message_id"))
+        token_raw_claim = token
+        post_id_for_log = doc.get("post_id")
+    else:
+        msg_id_to_send, legacy_raw = await verify_token_basic(token, bot_username)
+        if not msg_id_to_send:
+            try:
+                await cb.message.edit_text(
+                    "⏳ <b>Link expired.</b> Get a fresh one from the website.",
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton(Config.WEBSITE_BUTTON_TEXT, url=Config.WEBSITE_URL)]
+                    ]),
+                )
+            except Exception:
+                pass
+            return
+        token_raw_claim = legacy_raw
+
     try:
-        protect_default = SETTINGS.get("protect_content_enabled", True)
-        user_is_whitelisted = user_data.get("is_whitelisted", False)
-        final_protect_status = protect_default
-        if user_is_whitelisted:
-            final_protect_status = False
-            LOGGER.info(f"User {user_id} is whitelisted. Bypassing content protection.")
-        
+        await cb.message.delete()
+    except Exception:
+        pass
+
+    fake_msg = cb.message
+    await _send_file_to_user(
+        client, fake_msg, user_id, user_data,
+        msg_id_to_send, token_raw_claim, is_short, post_id_for_log,
+    )
+
+
+async def _send_file_to_user(
+    client, message, user_id: int, user_data: dict,
+    msg_id_to_send: int, token_raw_claim, is_short: bool,
+    post_id_for_log: int | None,
+):
+    status_msg = await message.reply_text(
+        "✅ <b>Verified. Sending file…</b>",
+        parse_mode=enums.ParseMode.HTML,
+    )
+
+    try:
+        protect_default  = SETTINGS.get("protect_content_enabled", True)
+        is_whitelisted   = user_data.get("is_whitelisted", False)
+        protect_final    = protect_default and not is_whitelisted
+
         sent_file_msg = await client.copy_message(
             chat_id=user_id,
             from_chat_id=Config.LOG_CHANNEL_ID,
             message_id=msg_id_to_send,
-            protect_content=final_protect_status
+            protect_content=protect_final,
         )
         if not sent_file_msg:
-            await status_msg.edit_text("<b>❌ Error: Could not send file.</b>", parse_mode=enums.ParseMode.HTML)
+            await status_msg.edit_text(
+                "❌ <b>Could not send file. Please try again.</b>",
+                parse_mode=enums.ParseMode.HTML,
+            )
             return
 
+        # ── Claim token ───────────────────────────────────────────────────────
         claimed = True
         if SETTINGS.get("single_use_tokens", True):
             if is_short:
-                doc_claimed = await claim_and_delete_short_token(token_raw_for_claim, user_id)
+                doc_claimed = await claim_and_delete_short_token(token_raw_claim, user_id)
                 if not doc_claimed:
                     try:
-                        await bot.delete_messages(chat_id=user_id, message_ids=sent_file_msg.id)
+                        await bot.delete_messages(user_id, sent_file_msg.id)
                     except Exception:
                         pass
                     await status_msg.edit_text(
-                        "<b>❌ This link has already been used by another user.</b>\n\nPlease get a fresh link from the website.",
-                        parse_mode=enums.ParseMode.HTML
+                        "❌ <b>Link already used.</b> Get a fresh link.",
+                        parse_mode=enums.ParseMode.HTML,
                     )
                     return
             else:
                 try:
-                    raw_hash = token_hash_raw(token_raw_for_claim)
-                    now_utc = datetime.now(timezone.utc)
-                    filt = {"hash": raw_hash, "$or": [{"used": False}, {"used": {"$exists": False}}]}
-                    update = {"$set": {"used": True, "used_by": user_id, "used_at": now_utc}}
-                    doc = await issued_tokens_col.find_one_and_update(filt, update, return_document=ReturnDocument.AFTER)
-                    if doc:
-                        claimed = True
-                    else:
+                    raw_hash = token_hash_raw(token_raw_claim)
+                    now_utc  = datetime.now(timezone.utc)
+                    filt     = {"hash": raw_hash, "$or": [{"used": False}, {"used": {"$exists": False}}]}
+                    upd      = {"$set": {"used": True, "used_by": user_id, "used_at": now_utc}}
+                    doc = await issued_tokens_col.find_one_and_update(
+                        filt, upd, return_document=ReturnDocument.AFTER
+                    )
+                    if not doc:
                         try:
                             await issued_tokens_col.insert_one({
-                                "hash": raw_hash,
-                                "issued_raw": token_raw_for_claim,
-                                "used": True,
-                                "used_by": user_id,
-                                "used_at": now_utc,
-                                "issued_at": now_utc
+                                "hash": raw_hash, "issued_raw": token_raw_claim,
+                                "used": True, "used_by": user_id,
+                                "used_at": now_utc, "issued_at": now_utc,
                             })
-                            claimed = True
                         except DuplicateKeyError:
-                            doc_existing = await issued_tokens_col.find_one({"hash": raw_hash})
-                            if doc_existing and doc_existing.get("used"):
+                            existing = await issued_tokens_col.find_one({"hash": raw_hash})
+                            if existing and existing.get("used"):
                                 claimed = False
-                            else:
-                                updated = await issued_tokens_col.find_one_and_update(
-                                    {"hash": raw_hash, "used": False},
-                                    {"$set": {"used": True, "used_by": user_id, "used_at": now_utc}},
-                                    return_document=ReturnDocument.AFTER
-                                )
-                                claimed = bool(updated and updated.get("used"))
                 except Exception as e:
-                    LOGGER.error(f"Error claiming legacy token: {e}", exc_info=True)
+                    LOGGER.error(f"Claim legacy token: {e}", exc_info=True)
                     claimed = False
 
                 if not claimed:
                     try:
-                        await bot.delete_messages(chat_id=user_id, message_ids=sent_file_msg.id)
+                        await bot.delete_messages(user_id, sent_file_msg.id)
                     except Exception:
                         pass
                     await status_msg.edit_text(
-                        "<b>❌ This link has already been used by another user.</b>\n\nPlease get a fresh link from the website.",
-                        parse_mode=enums.ParseMode.HTML
+                        "❌ <b>Link already used.</b> Get a fresh link.",
+                        parse_mode=enums.ParseMode.HTML,
                     )
                     return
 
-        await log_sent_file_for_deletion(user_id, sent_file_msg, msg_id_to_send, post_id_for_logging)
+        # ── Log for auto-delete ───────────────────────────────────────────────
+        await log_sent_file_for_deletion(
+            user_id, sent_file_msg, msg_id_to_send, post_id_for_log
+        )
 
         try:
             await status_msg.delete()
         except Exception:
             pass
 
+        # ── Custom After-Send Messages ────────────────────────────────────────
         delete_hours = SETTINGS.get("file_delete_hours", Config.FILE_DELETE_HOURS)
-        try:
-            help_button = InlineKeyboardMarkup(
-                [[InlineKeyboardButton("Contact Admin", url="https://t.me/KeralaCaptainHelpBot")]]
+        if protect_final:
+            after_text = "Why Can't I Forward Because Telegram Is Copyright⚠️"
+        else:
+            after_text = (
+                f"You Can Forward This File Please Download Immediately Watch\n\n"
+                f"This File Deleted with in {delete_hours} hour please forward your personal Chat"
             )
+
+        try:
             await sent_file_msg.reply_text(
-                f"<b>⚠️ Download quickly</b>\n\nTo avoid copyright issues, this file will be removed in <b>{delete_hours} hours</b>.\nIf the link expires, get a fresh link from our website: {Config.WEBSITE_URL}\nIf you face issues (iPhone forwarding or others), contact admin:",
-                reply_markup=help_button,
-                parse_mode=enums.ParseMode.HTML
+                after_text,
+                parse_mode=enums.ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton(Config.WEBSITE_BUTTON_TEXT, url=Config.WEBSITE_URL)]
+                ]),
             )
         except Exception:
             pass
 
     except FileReferenceExpired:
-        LOGGER.warning(f"FileReferenceExpired for {msg_id_to_send}. Triggering refresh.")
+        LOGGER.warning(f"FileReferenceExpired for {msg_id_to_send}.")
         try:
-            await status_msg.edit_text("<b>⏳ The file reference expired. Refreshing now. Please try again in 1 minute.</b>", parse_mode=enums.ParseMode.HTML)
+            await status_msg.edit_text(
+                "⏳ <b>File reference expired. Refreshing…</b> Try again in 1 minute.",
+                parse_mode=enums.ParseMode.HTML,
+            )
         except Exception:
             pass
         asyncio.create_task(refresh_file_reference(client, msg_id_to_send))
+
     except (UserIsBlocked, PeerIdInvalid):
-        LOGGER.warning(f"User {user_id} has blocked the bot or peer invalid.")
+        LOGGER.warning(f"User {user_id} blocked or invalid.")
         try:
             await status_msg.delete()
         except Exception:
             pass
+
     except FloodWait as e:
-        wait = int(e.x) if hasattr(e, "x") else int(getattr(e, "value", 10))
-        LOGGER.warning(f"FloodWait {wait}s while sending to {user_id}.")
+        wait = int(getattr(e, "x", None) or getattr(e, "value", 10))
+        LOGGER.warning(f"FloodWait {wait}s for {user_id}.")
         try:
-            await status_msg.edit_text(f"<b>Flood wait: please wait {wait} seconds.</b>", parse_mode=enums.ParseMode.HTML)
+            await status_msg.edit_text(
+                f"⚡ <b>Please wait {wait} seconds.</b>",
+                parse_mode=enums.ParseMode.HTML,
+            )
         except Exception:
             pass
         await asyncio.sleep(wait + 1)
@@ -760,103 +1060,144 @@ async def start_command_handler(client: Client, message: Message):
             await status_msg.delete()
         except Exception:
             pass
+
     except Exception as e:
-        LOGGER.error(f"Failed to send message {msg_id_to_send} to {user_id}: {e}", exc_info=True)
+        LOGGER.error(f"_send_file_to_user {msg_id_to_send} → {user_id}: {e}", exc_info=True)
         try:
-            await status_msg.edit_text("<b>❌ A critical error occurred. Please try again later.</b>", parse_mode=enums.ParseMode.HTML)
+            await status_msg.edit_text(
+                "❌ <b>Error. Please try again later.</b>",
+                parse_mode=enums.ParseMode.HTML,
+            )
         except Exception:
             pass
 
-async def log_sent_file_for_deletion(user_id: int, message_obj: Message, original_message_id: int, post_id: int | None = None):
-    try:
-        delete_at = datetime.now(timezone.utc) + timedelta(hours=SETTINGS.get("file_delete_hours", Config.FILE_DELETE_HOURS))
-        file_name = None
-        if getattr(message_obj, "document", None) and getattr(message_obj.document, "file_name", None):
-            file_name = message_obj.document.file_name
-        elif getattr(message_obj, "audio", None) and getattr(message_obj.audio, "title", None):
-            file_name = message_obj.audio.title
-        elif message_obj.caption:
-            file_name = message_obj.caption.strip().split("\n", 1)[0][:200]
-        if not file_name:
-            file_name = "your file"
-        await sent_files_log_col.insert_one({
-            "user_id": user_id,
-            "telegram_message_id": message_obj.id,
-            "log_channel_message_id": original_message_id,
-            "file_name": file_name,
-            "sent_at": datetime.now(timezone.utc),
-            "delete_at": delete_at,
-            "post_id": post_id
-        })
-    except Exception as e:
-        LOGGER.error(f"Failed to log sent file: {e}", exc_info=True)
 
-async def auto_delete_task():
-    await asyncio.sleep(60)
-    LOGGER.info("Auto-delete task started.")
-    while True:
-        try:
-            now_utc = datetime.now(timezone.utc)
-            one_hour_from_now = now_utc + timedelta(hours=1)
-            cursor_notify = sent_files_log_col.find({
-                "delete_at": {"$lte": one_hour_from_now, "$gt": now_utc},
-                "notified_before_delete": {"$ne": True}
-            })
-            async for record in cursor_notify:
-                rec_id = record["_id"]
-                try:
-                    prev = await sent_files_log_col.find_one_and_update(
-                        {"_id": rec_id, "notified_before_delete": {"$ne": True}},
-                        {"$set": {"notified_before_delete": True}},
-                        return_document=ReturnDocument.BEFORE
-                    )
-                except Exception:
-                    prev = None
-                if not prev:
-                    continue
+# ─────────────────────────────────────────────────────────────────────────────
+# NEW FEATURE: PING COMMAND
+# ─────────────────────────────────────────────────────────────────────────────
+@bot.on_message(filters.command("ping") & filters.user(Config.ADMIN_IDS))
+async def ping_handler(client: Client, message: Message):
+    """A new feature added to check bot response time."""
+    start_time_ping = time.time()
+    reply = await message.reply_text("Pinging...")
+    end_time_ping = time.time()
+    ping_time = round((end_time_ping - start_time_ping) * 1000, 3)
+    await reply.edit_text(f"🏓 Pong!\nResponse time: `{ping_time} ms`")
 
-                user_id = record.get("user_id")
-                file_name = record.get("file_name", "your file")
-                try:
-                    notify_text = (
-                        f"Reminder: the file <b>{file_name}</b> you downloaded will be removed in 1 hour. "
-                        f"If you need a new copy, get a fresh link from: <b>{Config.WEBSITE_URL}</b>"
-                    )
-                    await bot.send_message(user_id, notify_text, parse_mode=enums.ParseMode.HTML)
-                except Exception:
-                    pass
 
-            cursor = sent_files_log_col.find({"delete_at": {"$lte": now_utc}})
-            async for record in cursor:
-                user_id = record.get("user_id")
-                tmsg_id = record.get("telegram_message_id")
-                file_name = record.get("file_name", "your file")
-                try:
-                    try:
-                        await bot.delete_messages(chat_id=user_id, message_ids=tmsg_id)
-                    except (UserIsBlocked, PeerIdInvalid, MessageNotModified):
-                        pass
-                    except Exception as e:
-                        LOGGER.error(f"Error deleting message {tmsg_id} for {user_id}: {e}", exc_info=True)
-                    try:
-                        notify_text = (
-                            f"Hello, your download link for the file <b>{file_name}</b> has expired. "
-                            f"To get a new link, please visit our website: <b>{Config.WEBSITE_URL}</b>"
-                        )
-                        await bot.send_message(user_id, notify_text, parse_mode=enums.ParseMode.HTML)
-                    except (UserIsBlocked, PeerIdInvalid):
-                        LOGGER.info(f"Could not send expiry notification to {user_id} (blocked/invalid).")
-                    except Exception as e:
-                        LOGGER.error(f"Failed to send expiry notification to {user_id}: {e}", exc_info=True)
-                finally:
-                    try:
-                        await sent_files_log_col.delete_one({"_id": record["_id"]})
-                    except Exception as e:
-                        LOGGER.error(f"Failed to delete sent_files_log record: {e}", exc_info=True)
-        except Exception as e:
-            LOGGER.critical(f"Error in auto_delete_task loop: {e}", exc_info=True)
-        
-        await asyncio.sleep(60)
+# ─────────────────────────────────────────────────────────────────────────────
+# MISC COMMANDS
+# ─────────────────────────────────────────────────────────────────────────────
+
+@bot.on_message(filters.command(["myid", "id"]) & filters.private)
+async def myid_handler(client: Client, message: Message):
+    await message.reply_text(
+        f"<b>Your Telegram ID:</b> <code>{message.from_user.id}</code>",
+        parse_mode=enums.ParseMode.HTML,
+    )
+
+
+@bot.on_message(
+    filters.command("inspect_token") &
+    filters.user(Config.ADMIN_IDS) &
+    filters.private
+)
+async def inspect_token_cmd(client, message: Message):
+    if len(message.command) < 2:
+        await message.reply_text("Usage: /inspect_token <shortid_or_token>")
+        return
+    token = message.text.split(" ", 1)[1].strip()
+    if re.fullmatch(r"[A-Za-z0-9]{4,20}", token):
+        doc = await temp_tokens_col.find_one({"_id": token})
+        await message.reply_text(f"<pre>{doc}</pre>", parse_mode=enums.ParseMode.HTML)
+        return
+    raw, err = parse_token_raw(token)
+    if not raw:
+        await message.reply_text(f"Decode error: {err}", parse_mode=enums.ParseMode.HTML)
+        return
+    h   = token_hash_raw(raw)
+    doc = await issued_tokens_col.find_one({"hash": h})
+    await message.reply_text(
+        f"<pre>{raw}</pre>\nhash: {h}\nDB: {doc}",
+        parse_mode=enums.ParseMode.HTML,
+    )
+
+
+@bot.on_message(
+    filters.command("revoke_short") &
+    filters.user(Config.ADMIN_IDS) &
+    filters.private
+)
+async def revoke_short_cmd(client, message: Message):
+    if len(message.command) < 2:
+        await message.reply_text("Usage: /revoke_short <shortid>")
+        return
+    short = message.text.split(" ", 1)[1].strip()
+    res   = await temp_tokens_col.delete_one({"_id": short})
+    await message.reply_text(
+        "✅ Short token revoked." if res.deleted_count else "Token not found."
+    )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ADMIN PANEL 
+# ─────────────────────────────────────────────────────────────────────────────
+
+def get_main_admin_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📊 Statistics",      callback_data="admin_stats")],
+        [InlineKeyboardButton("📅 Detailed Stats", callback_data="admin_stats_detail")],
+        [InlineKeyboardButton("⚙️ Settings",       callback_data="admin_settings")],
+        [InlineKeyboardButton("📣 Broadcast",      callback_data="admin_broadcast")],
+        [
+            InlineKeyboardButton("🚫 Ban User",   callback_data="admin_ban"),
+            InlineKeyboardButton("✅ Unban User", callback_data="admin_unban"),
+        ],
+    ])
+
+
+def get_settings_keyboard():
+    fsub_s    = "✅ ON" if SETTINGS.get("force_sub_enabled")        else "❌ OFF"
+    prot_s    = "✅ ON" if SETTINGS.get("protect_content_enabled") else "❌ OFF"
+    single_s  = "✅ ON" if SETTINGS.get("single_use_tokens", True) else "❌ OFF"
+    del_h     = SETTINGS.get("file_delete_hours", Config.FILE_DELETE_HOURS)
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"Force Subscribe: {fsub_s}",    callback_data="admin_toggle_fsub")],
+        [InlineKeyboardButton(f"Protect Content: {prot_s}",   callback_data="admin_toggle_protect")],
+        [InlineKeyboardButton(f"Single-Use Tokens: {single_s}", callback_data="admin_toggle_single_use")],
+        [InlineKeyboardButton("Manage Whitelist ➡️",            callback_data="admin_whitelist_menu")],
+        [InlineKeyboardButton(f"Delete Time: {del_h}h",        callback_data="admin_set_delete_time")],
+        [InlineKeyboardButton("Set ForceSub Channel",          callback_data="admin_set_fsub_channel")],
+        [InlineKeyboardButton("⬅️ Back",                       callback_data="admin_main_menu")],
+    ])
+
+
+def get_whitelist_keyboard():
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("➕ Add User",    callback_data="admin_wl_add"),
+            InlineKeyboardButton("❌ Remove User", callback_data="admin_wl_remove"),
+        ],
+        [
+            InlineKeyboardButton("🔍 Check User",   callback_data="admin_wl_check"),
+            InlineKeyboardButton("📊 Total",        callback_data="admin_wl_total"),
+        ],
+        [InlineKeyboardButton("⬅️ Back to Settings", callback_data="admin_settings")],
+    ])
+
+
+@bot.on_message(
+    filters.command("admin") &
+    filters.user(Config.ADMIN_IDS) &
+    filters.private
+)
+async def admin_panel_handler(client, message: Message):
+    await message.reply_text("Admin Panel", reply_markup=get_main_admin_keyboard())
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ADMIN STATS 
+# ─────────────────────────────────────────────────────────────────────────────
 
 def _fmt(n):
     try:
@@ -864,221 +1205,284 @@ def _fmt(n):
     except Exception:
         return str(n)
 
+
+async def handle_admin_stats(callback: CallbackQuery):
+    await callback.answer()
+    total_users     = await get_total_users_count()
+    today_users     = await get_today_users_count()
+    banned_count    = await get_banned_users_count()
+    whitelist_count = await users_col.count_documents({"is_whitelisted": True})
+
+    now       = datetime.now(timezone.utc)
+    today_s   = now.replace(hour=0, minute=0, second=0, microsecond=0)
+
+    td = await get_stats_for_period(today_s)
+
+    text = (
+        f"<b>📊 Quick Stats</b>\n\n"
+        f"👥 Total users: <b>{_fmt(total_users)}</b>\n"
+        f"🆕 New today:   <b>{_fmt(today_users)}</b>\n"
+        f"🚫 Banned:      <b>{_fmt(banned_count)}</b>\n"
+        f"⭐ Whitelisted: <b>{_fmt(whitelist_count)}</b>\n\n"
+        f"⬇️ Downloads today: <b>{_fmt(td['count'])}</b>\n"
+        f"🏆 Top file today: <b>{td['top_file']}</b> ({_fmt(td['top_file_count'])}×)\n"
+        f"👤 Top user today: <code>{td['top_user']}</code> ({_fmt(td['top_user_count'])} files)\n\n"
+        f"Tap <b>📅 Detailed Stats</b> for week/month/year breakdown."
+    )
+    try:
+        await callback.message.edit_text(
+            text, reply_markup=get_main_admin_keyboard(), parse_mode=enums.ParseMode.HTML
+        )
+    except Exception:
+        await callback.message.reply_text(
+            text, reply_markup=get_main_admin_keyboard(), parse_mode=enums.ParseMode.HTML
+        )
+
+
+async def handle_admin_stats_detail(callback: CallbackQuery):
+    await callback.answer("Loading detailed stats…")
+    now = datetime.now(timezone.utc)
+
+    def _start(delta_days=0, week=False, month=False, year=False):
+        if week:
+            return now - timedelta(days=now.weekday())
+        if month:
+            return now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        if year:
+            return now.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+        base = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        return base - timedelta(days=delta_days)
+
+    today_s     = _start(0)
+    yesterday_s = _start(1)
+    week_s      = _start(week=True)
+    month_s     = _start(month=True)
+    year_s      = _start(year=True)
+
+    td  = await get_stats_for_period(today_s)
+    yd  = await get_stats_for_period(yesterday_s, today_s)
+    wk  = await get_stats_for_period(week_s)
+    mo  = await get_stats_for_period(month_s)
+    yr  = await get_stats_for_period(year_s)
+    all_time_count = await download_stats_col.count_documents({})
+
+    text = (
+        f"<b>📅 Detailed Download Stats</b>\n\n"
+        f"<b>Today</b>      ➜  {_fmt(td['count'])} downloads\n"
+        f"  Top file: <i>{td['top_file']}</i> ({td['top_file_count']}×)\n"
+        f"  Top user: <code>{td['top_user']}</code> ({td['top_user_count']} files)\n\n"
+        f"<b>Yesterday</b>  ➜  {_fmt(yd['count'])} downloads\n"
+        f"  Top file: <i>{yd['top_file']}</i> ({yd['top_file_count']}×)\n\n"
+        f"<b>This Week</b>  ➜  {_fmt(wk['count'])} downloads\n"
+        f"  Top file: <i>{wk['top_file']}</i> ({wk['top_file_count']}×)\n\n"
+        f"<b>This Month</b> ➜  {_fmt(mo['count'])} downloads\n"
+        f"  Top user: <code>{mo['top_user']}</code> ({mo['top_user_count']} files)\n\n"
+        f"<b>This Year</b>  ➜  {_fmt(yr['count'])} downloads\n\n"
+        f"<b>All Time</b>   ➜  {_fmt(all_time_count)} downloads"
+    )
+    back_btn = InlineKeyboardMarkup([
+        [InlineKeyboardButton("⬅️ Back", callback_data="admin_main_menu")]
+    ])
+    try:
+        await callback.message.edit_text(
+            text, reply_markup=back_btn, parse_mode=enums.ParseMode.HTML
+        )
+    except Exception:
+        await callback.message.reply_text(
+            text, reply_markup=back_btn, parse_mode=enums.ParseMode.HTML
+        )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ADMIN CALLBACK ROUTER
+# ─────────────────────────────────────────────────────────────────────────────
+
 @bot.on_callback_query()
 async def admin_callback_router(client: Client, callback: CallbackQuery):
-    data = callback.data or ""
+    data    = callback.data or ""
     user_id = callback.from_user.id
+
     if user_id not in Config.ADMIN_IDS:
         try:
             await callback.answer("Unauthorized", show_alert=True)
         except Exception:
             pass
         return
-    
+
     if data == "admin_stats":
         await handle_admin_stats(callback)
-    
+
+    elif data == "admin_stats_detail":
+        await handle_admin_stats_detail(callback)
+
     elif data == "admin_settings":
         await callback.answer()
         try:
-            await callback.message.edit_text("Settings panel", reply_markup=get_settings_keyboard(), parse_mode=enums.ParseMode.HTML)
+            await callback.message.edit_text(
+                "Settings", reply_markup=get_settings_keyboard(),
+                parse_mode=enums.ParseMode.HTML,
+            )
         except Exception:
             pass
-    
+
     elif data == "admin_broadcast":
         await callback.answer()
         await set_admin_conv(user_id, "awaiting_broadcast")
-        await callback.message.edit_text("Please send the message to broadcast. (Forwarding not supported yet)")
+        await callback.message.edit_text(
+            "Please send the message to broadcast to all users."
+        )
 
     elif data == "admin_ban":
         await callback.answer()
         await set_admin_conv(user_id, "awaiting_ban_id")
-        await callback.message.edit_text("Please send the User ID to **ban**.")
-    
+        await callback.message.edit_text("Send the User ID to <b>ban</b>.",
+                                          parse_mode=enums.ParseMode.HTML)
+
     elif data == "admin_unban":
         await callback.answer()
         await set_admin_conv(user_id, "awaiting_unban_id")
-        await callback.message.edit_text("Please send the User ID to **unban**.")
+        await callback.message.edit_text("Send the User ID to <b>unban</b>.",
+                                          parse_mode=enums.ParseMode.HTML)
 
     elif data.startswith("admin_toggle_"):
         key = data.replace("admin_toggle_", "")
-        if key == "fsub":
-            new = not SETTINGS.get("force_sub_enabled", False)
-            await update_db_setting("force_sub_enabled", new)
-            await callback.answer(f"Force sub set to {new}")
-            await callback.message.edit_reply_markup(reply_markup=get_settings_keyboard())
-        elif key == "protect":
-            new = not SETTINGS.get("protect_content_enabled", True)
-            await update_db_setting("protect_content_enabled", new)
-            await callback.answer(f"Protect content set to {new}")
-            await callback.message.edit_reply_markup(reply_markup=get_settings_keyboard())
-        elif key == "single_use":
-            new = not SETTINGS.get("single_use_tokens", True)
-            await update_db_setting("single_use_tokens", new)
-            await callback.answer(f"Single-use tokens set to {new}")
-            await callback.message.edit_reply_markup(reply_markup=get_settings_keyboard())
+        setting_map = {
+            "fsub":       "force_sub_enabled",
+            "protect":    "protect_content_enabled",
+            "single_use": "single_use_tokens",
+        }
+        sk = setting_map.get(key)
+        if sk:
+            new_val = not SETTINGS.get(sk, True)
+            await update_db_setting(sk, new_val)
+            await callback.answer(f"{sk} → {new_val}")
+            try:
+                await callback.message.edit_reply_markup(
+                    reply_markup=get_settings_keyboard()
+                )
+            except Exception:
+                pass
         else:
             await callback.answer("Unknown toggle", show_alert=True)
-    
+
     elif data == "admin_set_delete_time":
         await callback.answer()
         await set_admin_conv(user_id, "awaiting_delete_time")
-        await callback.message.edit_text("Please send the new delete time in hours (e.g., 12).")
+        await callback.message.edit_text("Send the new delete time in hours (e.g., 12).")
 
     elif data == "admin_set_fsub_channel":
         await callback.answer()
         await set_admin_conv(user_id, "awaiting_fsub_channel")
-        await callback.message.edit_text("Please send the channel ID (e.g., -100...) or username (@...).")
+        await callback.message.edit_text(
+            "Send the channel ID (e.g., -1001234567890) or username (@channelname)."
+        )
 
     elif data == "admin_whitelist_menu":
         await callback.answer()
-        text = "<b>Manage Whitelist</b>\n\nUsers on this list will bypass `Protect Content` and be able to forward files."
-        await callback.message.edit_text(text, reply_markup=get_whitelist_keyboard(), parse_mode=enums.ParseMode.HTML)
-    
+        await callback.message.edit_text(
+            "<b>Manage Whitelist</b>\n\n"
+            "Whitelisted users bypass content protection and can forward files.",
+            reply_markup=get_whitelist_keyboard(),
+            parse_mode=enums.ParseMode.HTML,
+        )
+
     elif data == "admin_wl_add":
         await callback.answer()
         await set_admin_conv(user_id, "awaiting_wl_add_id")
-        await callback.message.edit_text("Please send the User ID to **add** to the whitelist.", parse_mode=enums.ParseMode.HTML)
+        await callback.message.edit_text("Send the User ID to <b>add</b> to whitelist.",
+                                          parse_mode=enums.ParseMode.HTML)
 
     elif data == "admin_wl_remove":
         await callback.answer()
         await set_admin_conv(user_id, "awaiting_wl_remove_id")
-        await callback.message.edit_text("Please send the User ID to **remove** from the whitelist.", parse_mode=enums.ParseMode.HTML)
-    
+        await callback.message.edit_text("Send the User ID to <b>remove</b> from whitelist.",
+                                          parse_mode=enums.ParseMode.HTML)
+
     elif data == "admin_wl_check":
         await callback.answer()
         await set_admin_conv(user_id, "awaiting_wl_check_id")
-        await callback.message.edit_text("Please send the User ID to **check**.", parse_mode=enums.ParseMode.HTML)
+        await callback.message.edit_text("Send the User ID to <b>check</b>.",
+                                          parse_mode=enums.ParseMode.HTML)
 
     elif data == "admin_wl_total":
-        await callback.answer("Checking count...")
+        await callback.answer("Checking…")
+        count = await users_col.count_documents({"is_whitelisted": True})
         try:
-            count = await users_col.count_documents({"is_whitelisted": True})
             await callback.message.edit_text(
-                f"📊 There are currently <b>{count}</b> users on the whitelist.",
+                f"📊 <b>{_fmt(count)}</b> users on the whitelist.",
                 reply_markup=get_whitelist_keyboard(),
-                parse_mode=enums.ParseMode.HTML
+                parse_mode=enums.ParseMode.HTML,
             )
-        except Exception as e:
-            await callback.message.edit_text(f"Error counting: {e}", reply_markup=get_whitelist_keyboard())
+        except Exception:
+            pass
 
     elif data == "admin_main_menu":
         await callback.answer()
-        await callback.message.edit_text("Admin Panel", reply_markup=get_main_admin_keyboard(), parse_mode=enums.ParseMode.HTML)
-    
+        try:
+            await callback.message.edit_text(
+                "Admin Panel", reply_markup=get_main_admin_keyboard(),
+                parse_mode=enums.ParseMode.HTML,
+            )
+        except Exception:
+            pass
+
     else:
         await callback.answer()
 
-async def handle_admin_stats(callback: CallbackQuery):
-    await callback.answer()
-    total_users = await get_total_users_count()
-    today_users = await get_today_users_count()
-    banned_count = await get_banned_users_count()
-    whitelist_count = await users_col.count_documents({"is_whitelisted": True})
-    
-    today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-    downloads_today = await sent_files_log_col.count_documents({"sent_at": {"$gte": today_start}})
-    downloads_total = await sent_files_log_col.count_documents({})
-    
-    pipeline = [
-        {"$match": {"sent_at": {"$gte": today_start}}},
-        {"$group": {"_id": "$log_channel_message_id", "count": {"$sum": 1}, "file_name": {"$first": "$file_name"}}},
-        {"$sort": {"count": -1}},
-        {"$limit": 1}
-    ]
-    top_today = await sent_files_log_col.aggregate(pipeline).to_list(length=1)
-    top_file_name = top_today[0].get("file_name", "—") if top_today else "—"
-    top_file_count = top_today[0].get("count", 0) if top_today else 0
 
-    pipeline_user = [
-        {"$match": {"sent_at": {"$gte": today_start}}},
-        {"$group": {"_id": "$user_id", "count": {"$sum": 1}}},
-        {"$sort": {"count": -1}},
-        {"$limit": 1}
-    ]
-    top_user = await sent_files_log_col.aggregate(pipeline_user).to_list(length=1)
-    top_user_id = top_user[0].get("_id", "—") if top_user else "—"
-    top_user_count = top_user[0].get("count", 0) if top_user else 0
-    
-    text = (
-        f"<b>📊 Admin statistics</b>\n\n"
-        f"Total users: <b>{_fmt(total_users)}</b>\n"
-        f"New users today: <b>{_fmt(today_users)}</b>\n"
-        f"Total downloads (all time): <b>{_fmt(downloads_total)}</b>\n"
-        f"Downloads today: <b>{_fmt(downloads_today)}</b>\n\n"
-        f"Top file today: <b>{top_file_name}</b> — <b>{_fmt(top_file_count)}</b> downloads\n"
-        f"Top user today: <b>{top_user_id}</b> — <b>{_fmt(top_user_count)}</b> downloads\n\n"
-        f"Banned users: <b>{_fmt(banned_count)}</b>\n"
-        f"Whitelisted users: <b>{_fmt(whitelist_count)}</b>"
-    )
-    try:
-        await callback.message.edit_text(text, reply_markup=get_main_admin_keyboard(), parse_mode=enums.ParseMode.HTML)
-    except Exception:
-        await callback.message.reply_text(text, reply_markup=get_main_admin_keyboard(), parse_mode=enums.ParseMode.HTML)
-        
-@bot.on_message(filters.command(["myid", "id"]) & filters.private)
-async def myid_handler(client: Client, message: Message):
-    uid = message.from_user.id
-    await message.reply_text(
-        f"<b>Your Telegram ID:</b> <code>{uid}</code>",
-        parse_mode=enums.ParseMode.HTML
-    )
-    
-@bot.on_message(filters.command("admin") & filters.user(Config.ADMIN_IDS) & filters.private)
-async def admin_panel_handler(client, message: Message):
-    await message.reply_text("Admin Panel (Use buttons)", reply_markup=get_main_admin_keyboard())
+# ─────────────────────────────────────────────────────────────────────────────
+# ADMIN CONVERSATION TEXT HANDLER
+# ─────────────────────────────────────────────────────────────────────────────
 
-@bot.on_message(filters.private & filters.user(Config.ADMIN_IDS) & ~filters.regex(r"^/") & filters.text)
+@bot.on_message(
+    filters.private &
+    filters.user(Config.ADMIN_IDS) &
+    ~filters.regex(r"^/") &
+    filters.text
+)
 async def admin_conversation_handler(client: Client, message: Message):
     admin_id = message.from_user.id
-    conv = await get_admin_conv(admin_id)
+    conv     = await get_admin_conv(admin_id)
     if not conv:
         return
 
     stage = conv.get("stage")
-    text = (message.text or "").strip()
-    
+    text  = (message.text or "").strip()
+
     if stage == "awaiting_wl_add_id":
         try:
-            target_user_id = int(text)
-            await users_col.update_one({"_id": target_user_id}, {"$set": {"is_whitelisted": True}}, upsert=True)
+            uid = int(text)
+            await users_col.update_one({"_id": uid}, {"$set": {"is_whitelisted": True}}, upsert=True)
             await clear_admin_conv(admin_id)
-            await message.reply_text(f"✅ Success! User `{target_user_id}` is now on the whitelist.", reply_markup=get_whitelist_keyboard())
+            await message.reply_text(f"✅ User `{uid}` added to whitelist.",
+                                      reply_markup=get_whitelist_keyboard())
             try:
-                await client.send_message(target_user_id, "🎉 Congratulations! You have been added to our whitelist. You can now forward files from this bot.")
+                await client.send_message(uid, "🎉 You've been added to the whitelist. You can now forward files!")
             except (UserIsBlocked, PeerIdInvalid):
-                await message.reply_text(f"✅ Success! User `{target_user_id}` is whitelisted, but I could not notify them (they may have blocked the bot).")
+                pass
         except ValueError:
-            await message.reply_text("Invalid User ID. Please send numbers only. Operation cancelled.")
-        except Exception as e:
-            await message.reply_text(f"Error: {e}")
+            await message.reply_text("Invalid ID. Numbers only.")
 
     elif stage == "awaiting_wl_remove_id":
         try:
-            target_user_id = int(text)
-            await users_col.update_one({"_id": target_user_id}, {"$set": {"is_whitelisted": False}})
+            uid = int(text)
+            await users_col.update_one({"_id": uid}, {"$set": {"is_whitelisted": False}})
             await clear_admin_conv(admin_id)
-            await message.reply_text(f"🗑️ Success! User `{target_user_id}` has been removed from the whitelist.", reply_markup=get_whitelist_keyboard())
-            try:
-                await client.send_message(target_user_id, "You have been removed from the whitelist. File forwarding is now disabled for you (based on global settings).")
-            except (UserIsBlocked, PeerIdInvalid):
-                await message.reply_text(f"🗑️ Success! User `{target_user_id}` was removed, but I could not notify them.")
+            await message.reply_text(f"🗑️ User `{uid}` removed from whitelist.",
+                                      reply_markup=get_whitelist_keyboard())
         except ValueError:
-            await message.reply_text("Invalid User ID. Please send numbers only. Operation cancelled.")
-        except Exception as e:
-            await message.reply_text(f"Error: {e}")
+            await message.reply_text("Invalid ID.")
 
     elif stage == "awaiting_wl_check_id":
         try:
-            target_user_id = int(text)
-            user_data = await users_col.find_one({"_id": target_user_id})
+            uid       = int(text)
+            user_data = await users_col.find_one({"_id": uid})
             await clear_admin_conv(admin_id)
-            if user_data and user_data.get("is_whitelisted"):
-                await message.reply_text(f"Yes, User `{target_user_id}` **is** on the whitelist.", reply_markup=get_whitelist_keyboard())
-            else:
-                await message.reply_text(f"No, User `{target_user_id}` is **not** on the whitelist.", reply_markup=get_whitelist_keyboard())
+            status = "✅ IS" if (user_data and user_data.get("is_whitelisted")) else "❌ NOT"
+            await message.reply_text(f"User `{uid}` {status} on the whitelist.",
+                                      reply_markup=get_whitelist_keyboard())
         except ValueError:
-            await message.reply_text("Invalid User ID. Please send numbers only. Operation cancelled.")
+            await message.reply_text("Invalid ID.")
 
     elif stage == "awaiting_delete_time":
         try:
@@ -1087,55 +1491,50 @@ async def admin_conversation_handler(client: Client, message: Message):
                 raise ValueError
             await update_db_setting("file_delete_hours", new_time)
             await clear_admin_conv(admin_id)
-            SETTINGS['file_delete_hours'] = new_time
-            await message.reply_text(f"✅ File delete time set to {new_time} hours.", reply_markup=get_settings_keyboard())
+            SETTINGS["file_delete_hours"] = new_time
+            await message.reply_text(f"✅ Delete time set to {new_time}h.",
+                                      reply_markup=get_settings_keyboard())
         except ValueError:
-            await message.reply_text("Invalid number. Must be a positive integer. Operation cancelled.")
-    
+            await message.reply_text("Must be a positive integer.")
+
     elif stage == "awaiting_fsub_channel":
         try:
-            if text.startswith("@"):
-                channel_id = text
-            else:
-                channel_id = int(text)
-            
-            await client.get_chat(channel_id)
-            
-            await update_db_setting("force_sub_channel_id", channel_id)
+            ch_id = text if text.startswith("@") else int(text)
+            await client.get_chat(ch_id)
+            await update_db_setting("force_sub_channel_id", ch_id)
+            SETTINGS["force_sub_channel_id"] = ch_id
             await clear_admin_conv(admin_id)
-            SETTINGS['force_sub_channel_id'] = channel_id
-            await message.reply_text(f"✅ ForceSub channel set to `{channel_id}`.", reply_markup=get_settings_keyboard())
-        except ValueError:
-            await message.reply_text("Invalid ID. Must be an integer (like -100...) or a username (@...).")
-        except RPCError as e:
-            await message.reply_text(f"❌ Error setting channel: {e}\n\nMake sure the bot is an admin in that channel.")
-        except Exception as e:
-            await message.reply_text(f"❌ An unexpected error occurred: {e}")
+            await message.reply_text(f"✅ ForceSub channel set to `{ch_id}`.",
+                                      reply_markup=get_settings_keyboard())
+        except (ValueError, RPCError) as e:
+            await message.reply_text(f"❌ Error: {e}\nMake sure the bot is an admin in that channel.")
 
     elif stage == "awaiting_ban_id":
         try:
-            target_user_id = int(text)
-            await users_col.update_one({"_id": target_user_id}, {"$set": {"is_banned": True}}, upsert=True)
+            uid = int(text)
+            await users_col.update_one({"_id": uid}, {"$set": {"is_banned": True}}, upsert=True)
             await clear_admin_conv(admin_id)
-            await message.reply_text(f"🚫 User `{target_user_id}` has been banned.", reply_markup=get_main_admin_keyboard())
+            await message.reply_text(f"🚫 User `{uid}` banned.",
+                                      reply_markup=get_main_admin_keyboard())
         except ValueError:
-            await message.reply_text("Invalid User ID. Operation cancelled.")
+            await message.reply_text("Invalid ID.")
 
     elif stage == "awaiting_unban_id":
         try:
-            target_user_id = int(text)
-            await users_col.update_one({"_id": target_user_id}, {"$set": {"is_banned": False}})
+            uid = int(text)
+            await users_col.update_one({"_id": uid}, {"$set": {"is_banned": False}})
             await clear_admin_conv(admin_id)
-            await message.reply_text(f"✅ User `{target_user_id}` has been unbanned.", reply_markup=get_main_admin_keyboard())
+            await message.reply_text(f"✅ User `{uid}` unbanned.",
+                                      reply_markup=get_main_admin_keyboard())
         except ValueError:
-            await message.reply_text("Invalid User ID. Operation cancelled.")
+            await message.reply_text("Invalid ID.")
 
     elif stage == "awaiting_broadcast":
         await clear_admin_conv(admin_id)
-        await message.reply_text("Broadcast started... (This may take a while)")
-        user_ids = await get_all_user_ids()
+        await message.reply_text("📣 Broadcasting…")
+        user_ids      = await get_all_user_ids()
         success_count = 0
-        fail_count = 0
+        fail_count    = 0
         for uid in user_ids:
             try:
                 await bot.send_message(uid, text, parse_mode=enums.ParseMode.HTML)
@@ -1144,208 +1543,198 @@ async def admin_conversation_handler(client: Client, message: Message):
             except (UserIsBlocked, PeerIdInvalid):
                 fail_count += 1
             except FloodWait as e:
-                await asyncio.sleep(e.x + 1)
+                await asyncio.sleep(getattr(e, "x", 5) + 1)
             except Exception:
                 fail_count += 1
         await message.reply_text(
-            f"Broadcast complete.\n\nSent to: {success_count} users.\nFailed for: {fail_count} users.",
-            reply_markup=get_main_admin_keyboard()
+            f"✅ Broadcast done.\nSent: {success_count}  |  Failed: {fail_count}",
+            reply_markup=get_main_admin_keyboard(),
         )
 
-@bot.on_message(filters.command("inspect_token") & filters.user(Config.ADMIN_IDS) & filters.private)
-async def inspect_token_cmd(client, message: Message):
-    if len(message.command) < 2:
-        await message.reply_text("Usage: /inspect_token <shortid_or_longtoken>", parse_mode=enums.ParseMode.HTML)
-        return
-    token = message.text.split(" ", 1)[1].strip()
-    if re.fullmatch(r'[A-Za-z0-9]{4,20}', token):
-        doc = await temp_tokens_col.find_one({"_id": token})
-        await message.reply_text(f"<pre>{doc}</pre>", parse_mode=enums.ParseMode.HTML)
-        return
-    raw, err = parse_token_raw(token)
-    if not raw:
-        await message.reply_text(f"Decode error: {err}", parse_mode=enums.ParseMode.HTML)
-        return
-    h = token_hash_raw(raw)
-    doc = await issued_tokens_col.find_one({"hash": h})
-    await message.reply_text(f"<pre>{raw}</pre>\n\nhash: {h}\nDB record: {doc}", parse_mode=enums.ParseMode.HTML)
 
-@bot.on_message(filters.command("revoke_short") & filters.user(Config.ADMIN_IDS) & filters.private)
-async def revoke_short_cmd(client, message: Message):
-    if len(message.command) < 2:
-        await message.reply_text("Usage: /revoke_short <shortid>", parse_mode=enums.ParseMode.HTML)
-        return
-    short = message.text.split(" ", 1)[1].strip()
-    res = await temp_tokens_col.delete_one({"_id": short})
-    if res.deleted_count:
-        await message.reply_text("Short token revoked.", parse_mode=enums.ParseMode.HTML)
-    else:
-        await message.reply_text("Token not found.", parse_mode=enums.ParseMode.HTML)
+# ─────────────────────────────────────────────────────────────────────────────
+# WEB SERVER 
+# ─────────────────────────────────────────────────────────────────────────────
 
 routes = web.RouteTableDef()
 
-@routes.get('/')
+@routes.get("/", allow_head=True)
 async def root_handler(request):
     uptime = timedelta(seconds=int(time.time() - start_time))
-    bot_username = "Unknown"
     try:
-        me = await bot.get_me()
-        bot_username = f"@{me.username}"
+        me       = await bot.get_me()
+        username = f"@{me.username}"
     except Exception:
-        bot_username = "Unknown"
-    return web.Response(text=f"Bot is alive!\nBot Username: {bot_username}\nUptime: {uptime}", content_type='text/plain')
+        username = "Unknown"
+    return web.Response(
+        text=f"Bot: {username}\nUptime: {uptime}",
+        content_type="text/plain",
+    )
 
-@routes.get('/health')
-async def health_check_handler(request):
-    return web.Response(text="OK", content_type='text/plain')
+@routes.get("/health")
+async def health_handler(request):
+    return web.Response(text="OK", content_type="text/plain")
 
-@routes.get('/admin/export_stats')
+@routes.get("/admin/export_stats")
 async def export_stats_csv(request):
-    auth = request.headers.get('Authorization', '')
-    if not auth.startswith('Bearer '):
-        return web.Response(status=401, text='Unauthorized')
-    if not hmac.compare_digest(auth.split(' ',1)[1], Config.KC_LINK_SECRET):
-        return web.Response(status=403, text='Forbidden')
-    
-    params = request.rel_url.query
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Bearer "):
+        return web.Response(status=401, text="Unauthorized")
+    if not hmac.compare_digest(auth.split(" ", 1)[1], Config.KC_LINK_SECRET):
+        return web.Response(status=403, text="Forbidden")
+
+    params   = request.rel_url.query
     try:
-        date_from = params.get('date_from')
-        date_to = params.get('date_to')
-        if date_from:
-            dt_from = datetime.fromisoformat(date_from).replace(tzinfo=timezone.utc)
-        else:
-            dt_from = datetime.now(timezone.utc) - timedelta(days=7)
-        if date_to:
-            dt_to = datetime.fromisoformat(date_to).replace(tzinfo=timezone.utc) + timedelta(days=1)
-        else:
-            dt_to = datetime.now(timezone.utc) + timedelta(days=1)
+        date_from = params.get("date_from")
+        date_to   = params.get("date_to")
+        dt_from   = (
+            datetime.fromisoformat(date_from).replace(tzinfo=timezone.utc)
+            if date_from else datetime.now(timezone.utc) - timedelta(days=7)
+        )
+        dt_to = (
+            datetime.fromisoformat(date_to).replace(tzinfo=timezone.utc) + timedelta(days=1)
+            if date_to else datetime.now(timezone.utc) + timedelta(days=1)
+        )
     except Exception:
-        return web.Response(status=400, text='Bad date format')
-    
+        return web.Response(status=400, text="Bad date format")
+
     pipeline = [
-        {"$match": {"sent_at": {"$gte": dt_from, "$lt": dt_to}}},
-        {"$project": {"user_id": 1, "file_name": 1, "sent_at": 1, "telegram_message_id": 1, "post_id": 1}}
+        {"$match": {"date": {"$gte": dt_from, "$lt": dt_to}}},
+        {"$project": {"user_id": 1, "file_name": 1, "date": 1, "post_id": 1}},
     ]
     rows = []
-    cursor = sent_files_log_col.aggregate(pipeline)
-    async for r in cursor:
+    async for r in download_stats_col.aggregate(pipeline):
         rows.append(r)
-    
-    import io, csv
-    buf = io.StringIO()
-    writer = csv.writer(buf)
-    writer.writerow(['user_id','file_name','sent_at','telegram_message_id','post_id'])
-    for r in rows:
-        writer.writerow([
-            r.get('user_id'),
-            r.get('file_name'),
-            r.get('sent_at').isoformat(),
-            r.get('telegram_message_id'),
-            r.get('post_id')
-        ])
-    return web.Response(text=buf.getvalue(), content_type='text/csv')
 
-@routes.post('/api/create_token')
+    buf    = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["user_id", "file_name", "date", "post_id"])
+    for r in rows:
+        writer.writerow([r.get("user_id"), r.get("file_name"),
+                         r.get("date", "").isoformat() if r.get("date") else "",
+                         r.get("post_id")])
+    return web.Response(text=buf.getvalue(), content_type="text/csv")
+
+
+@routes.post("/api/create_token")
 async def create_token_handler(request: web.Request):
-    LOGGER.info("Received request on /api/create_token")
+    LOGGER.info("POST /api/create_token")
+
+    auth_header = request.headers.get("Authorization", "")
+    if not auth_header.startswith("Bearer "):
+        return web.json_response({"error": "Authorization header missing."}, status=401)
+    if not hmac.compare_digest(auth_header.split(" ", 1)[1], Config.KC_LINK_SECRET):
+        LOGGER.warning("Invalid secret on /api/create_token")
+        return web.json_response({"error": "Invalid secret."}, status=401)
+
     try:
-        auth_header = request.headers.get('Authorization')
-        if not auth_header or not auth_header.startswith('Bearer '):
-            return web.json_response({'error': 'Authorization header missing.'}, status=401)
-        provided_secret = auth_header.split(' ', 1)[1]
-        if not hmac.compare_digest(provided_secret, Config.KC_LINK_SECRET):
-            LOGGER.warning("API call with invalid secret rejected.")
-            return web.json_response({'error': 'Invalid secret.'}, status=401)
+        data            = await request.json()
+        qualities_list  = data.get("qualities_list")
+        bot_username    = data.get("bot_username")
+        post_id         = data.get("post_id")
+        if not qualities_list or not bot_username:
+            return web.json_response({"error": "Missing qualities_list or bot_username."}, status=400)
     except Exception as e:
-        LOGGER.error(f"Auth check error: {e}")
-        return web.json_response({'error': 'Auth error.'}, status=401)
-    try:
-        data = await request.json()
-        qualities_list = data.get('qualities_list')
-        bot_username = data.get('bot_username')
-        post_id = data.get('post_id')
-        if not all([qualities_list, bot_username]):
-            return web.json_response({'error': 'Missing required data: qualities_list or bot_username'}, status=400)
-    except Exception as e:
-        LOGGER.error(f"API JSON decode error: {e}")
-        return web.json_response({'error': 'Invalid JSON body.'}, status=400)
-    
+        LOGGER.error(f"create_token JSON parse: {e}")
+        return web.json_response({"error": "Invalid JSON."}, status=400)
+
     download_links = []
     for item in qualities_list:
         try:
-            quality = str(item.get('quality', 'Unknown'))
-            message_id = int(item.get('id', 0))
-            size = int(item.get('size', 0))
+            quality    = str(item.get("quality", "Unknown"))
+            message_id = int(item.get("id", 0))
+            size       = int(item.get("size", 0))
             if not message_id:
                 continue
-            expiry_ts = int(time.time() + SETTINGS.get("token_expiry_seconds", Config.TOKEN_EXPIRY_SECONDS))
-            payload = f"{message_id}:{expiry_ts}:{bot_username}:api_v2"
-            signature = compute_expected_hmac(payload)
-            short_id = await create_short_token_for_msg(message_id, bot_username, signature, post_id=post_id)
+            expiry_ts  = int(time.time() + SETTINGS.get("token_expiry_seconds", Config.TOKEN_EXPIRY_SECONDS))
+            payload    = f"{message_id}:{expiry_ts}:{bot_username}:api_v2"
+            signature  = compute_expected_hmac(payload)
+            short_id   = await create_short_token_for_msg(
+                message_id, bot_username, signature, post_id=post_id
+            )
             if short_id:
-                link = f"https://t.me/{bot_username}?start={short_id}"
                 download_links.append({
-                    'quality': quality,
-                    'size': size,
-                    'link': link
+                    "quality": quality,
+                    "size":    size,
+                    "link":    f"https://t.me/{bot_username}?start={short_id}",
                 })
         except Exception as e:
-            LOGGER.error(f"Error processing quality {item}: {e}", exc_info=True)
-    
+            LOGGER.error(f"create_token item {item}: {e}", exc_info=True)
+
     if not download_links:
-        return web.json_response({'error': 'No links could be generated.'}, status=500)
-    
-    LOGGER.info(f"Successfully generated {len(download_links)} links for bot {bot_username}.")
-    return web.json_response({'links': download_links}, status=200)
+        return web.json_response({"error": "No links generated."}, status=500)
+
+    LOGGER.info(f"Generated {len(download_links)} links for {bot_username}.")
+    return web.json_response({"links": download_links}, status=200)
+
 
 async def start_web_server():
-    app = web.Application()
+    app    = web.Application()
     app.add_routes(routes)
     runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", Config.PORT)
+    site   = web.TCPSite(runner, "0.0.0.0", Config.PORT)
     try:
         await site.start()
-        LOGGER.info(f"Web server started on port {Config.PORT}.")
+        LOGGER.info(f"Web server on port {Config.PORT}.")
     except Exception as e:
-        LOGGER.error(f"Failed to start web server: {e}", exc_info=True)
+        LOGGER.error(f"Web server failed to start: {e}", exc_info=True)
         if bot.is_connected:
             await bot.stop()
         sys.exit(1)
 
+
+# ─────────────────────────────────────────────────────────────────────────────
+# STARTUP
+# ─────────────────────────────────────────────────────────────────────────────
+
 async def main_startup_logic():
     global start_time
     start_time = time.time()
-    LOGGER.info("Starting File Sender Bot V4.8 (patched, no limit)")
+    LOGGER.info("Starting Hollywood File Sender Bot v6.0")
+
     await load_settings_from_db()
     await create_db_indices()
+
     try:
         await bot.start()
-        bot_info = await bot.get_me()
-        LOGGER.info(f"Bot @{bot_info.username} started.")
+        bi = await bot.get_me()
+        LOGGER.info(f"Bot @{bi.username} started successfully.")
     except Exception as e:
         LOGGER.critical(f"Failed to start bot: {e}", exc_info=True)
         sys.exit(1)
-    
+
     asyncio.create_task(auto_delete_task())
-    
     await start_web_server()
+
     if Config.ADMIN_IDS:
         try:
             await bot.send_message(
                 Config.ADMIN_IDS[0],
-                "<b>✅ File Sender Bot (V4.8 patched) started.</b>\n\n- Auto-delete active.\n- Whitelist Management active.\n- No per-user file limit.",
-                parse_mode=enums.ParseMode.HTML
+                "<b>✅ Hollywood File Sender Bot v6.0 started.</b>\n\n"
+                "• Dedicated Hollywood DB Active\n"
+                "• Auto-delete & Expiry active\n"
+                "• Persistent stats active\n"
+                "• Force Sub fixed\n"
+                "• /ping command added for speed test",
+                parse_mode=enums.ParseMode.HTML,
             )
         except Exception:
             pass
-    LOGGER.info("Bot and web server running.")
+
+    LOGGER.info("Bot is running.")
     await asyncio.Event().wait()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ENTRY POINT
+# ─────────────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
     loop = asyncio.get_event_loop()
+
     async def shutdown_handler(sig):
-        LOGGER.info(f"Received exit signal {sig.name}. Shutting down...")
+        LOGGER.info(f"Signal {sig.name} — shutting down.")
         if bot and bot.is_connected:
             try:
                 await bot.stop()
@@ -1353,24 +1742,25 @@ if __name__ == "__main__":
                 pass
         tasks = [t for t in asyncio.all_tasks(loop) if t is not asyncio.current_task()]
         if tasks:
-            LOGGER.info(f"Cancelling {len(tasks)} tasks...")
-            [task.cancel() for task in tasks]
+            [t.cancel() for t in tasks]
             await asyncio.gather(*tasks, return_exceptions=True)
         loop.stop()
+
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
-            loop.add_signal_handler(sig, lambda s=sig: asyncio.create_task(shutdown_handler(s)))
+            loop.add_signal_handler(
+                sig, lambda s=sig: asyncio.create_task(shutdown_handler(s))
+            )
         except NotImplementedError:
-            LOGGER.warning(f"Signal handling for {sig.name} not supported on this platform.")
+            pass
+
     try:
         loop.run_until_complete(main_startup_logic())
         loop.run_forever()
     except KeyboardInterrupt:
-        LOGGER.info("KeyboardInterrupt received. Shutting down...")
-        if not loop.is_running():
-            asyncio.run(shutdown_handler(signal.SIGINT))
+        LOGGER.info("KeyboardInterrupt.")
     except Exception as e:
-        LOGGER.critical(f"A critical error forced the application to stop: {e}", exc_info=True)
+        LOGGER.critical(f"Critical error: {e}", exc_info=True)
     finally:
         LOGGER.info("Cleanup and exit.")
         if loop.is_running():
