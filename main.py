@@ -76,7 +76,7 @@ class Config:
     FILE_DELETE_HOURS    = int(os.environ.get("FILE_DELETE_HOURS", 12))
 
     # Hollywood specific website URL
-    WEBSITE_URL         = os.environ.get("WEBSITE_URL", "https://www.keralacaptain.shop")
+    WEBSITE_URL         = os.environ.get("WEBSITE_URL", "https://www.keralacaptain.site")
     WEBSITE_BUTTON_TEXT = os.environ.get("WEBSITE_BUTTON_TEXT", "🎬 Get Movis & wab series Link")
 
     PORT = int(os.environ.get("PORT", 8080))
