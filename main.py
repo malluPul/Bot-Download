@@ -75,6 +75,9 @@ class Config:
     TOKEN_EXPIRY_SECONDS = int(os.environ.get("TOKEN_EXPIRY_SECONDS", 1800))
     FILE_DELETE_HOURS    = int(os.environ.get("FILE_DELETE_HOURS", 12))
 
+    WORKER_TOKEN_SKEW_SECONDS = int(os.environ.get("WORKER_TOKEN_SKEW_SECONDS", 120))
+    WORKER_TOKEN_MAX_TTL      = int(os.environ.get("WORKER_TOKEN_MAX_TTL", 86400))
+
     # Hollywood specific website URL
     WEBSITE_URL         = os.environ.get("WEBSITE_URL", "https://www.keralacaptain.site")
     WEBSITE_BUTTON_TEXT = os.environ.get("WEBSITE_BUTTON_TEXT", "🎬 Get Movis & wab series Link")
@@ -135,6 +138,17 @@ bot = Client(
 
 start_time = time.time()
 
+BOT_USERNAME = ""
+
+
+async def get_bot_username() -> str:
+    global BOT_USERNAME
+    if BOT_USERNAME:
+        return BOT_USERNAME
+    info = await bot.get_me()
+    BOT_USERNAME = info.username or ""
+    return BOT_USERNAME
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # DATABASE SETUP
@@ -146,6 +160,8 @@ async def create_db_indices():
         existing = [i["name"] for i in await issued_tokens_col.list_indexes().to_list(None)]
         if "hash_1" not in existing:
             await issued_tokens_col.create_index("hash", unique=True, name="hash_1")
+        if "expire_at_1" not in existing:
+            await issued_tokens_col.create_index("expire_at", expireAfterSeconds=0, name="expire_at_1")
 
         # users
         existing = [i["name"] for i in await users_col.list_indexes().to_list(None)]
@@ -454,6 +470,83 @@ async def verify_token_basic(token_b64: str, expected_bot_username: str):
         return None, None
 
 
+WORKER_TOKEN_RE      = re.compile(r"w[A-Za-z0-9_-]{51}")
+WORKER_TOKEN_CONTEXT = b"kcw1|"
+
+
+def is_worker_token(token: str) -> bool:
+    return bool(token) and WORKER_TOKEN_RE.fullmatch(token) is not None
+
+
+def verify_worker_token(token: str, expected_bot_username: str):
+    if not is_worker_token(token) or not expected_bot_username:
+        return None
+    try:
+        encoded = token[1:]
+        raw = _base64url_decode(encoded)
+        if len(raw) != 38 or raw[0] != 1:
+            return None
+        if base64.urlsafe_b64encode(raw).rstrip(b"=").decode() != encoded:
+            return None
+        body, signature = raw[:22], raw[22:]
+        context  = WORKER_TOKEN_CONTEXT + expected_bot_username.lower().encode() + b"|"
+        expected = hmac.new(
+            Config.KC_LINK_SECRET.encode(), context + body, hashlib.sha256
+        ).digest()[:16]
+        if not hmac.compare_digest(expected, signature):
+            LOGGER.warning("Invalid worker token signature.")
+            return None
+        message_id = int.from_bytes(body[1:6], "big")
+        post_id    = int.from_bytes(body[6:10], "big")
+        expiry     = int.from_bytes(body[10:14], "big")
+        if message_id <= 0:
+            return None
+        now  = time.time()
+        skew = Config.WORKER_TOKEN_SKEW_SECONDS
+        if now > expiry + skew:
+            LOGGER.warning(f"Expired worker token for msg {message_id}.")
+            return None
+        if expiry - now > Config.WORKER_TOKEN_MAX_TTL + skew:
+            LOGGER.warning("Worker token expiry too far in the future.")
+            return None
+        return {
+            "message_id": message_id,
+            "post_id":    post_id or None,
+            "expiry":     expiry,
+            "hash":       hashlib.sha256(WORKER_TOKEN_CONTEXT + raw).hexdigest(),
+        }
+    except Exception as e:
+        LOGGER.error(f"Worker token verification error: {e}", exc_info=True)
+        return None
+
+
+async def claim_worker_token(token_hash: str, user_id: int, expiry: int) -> bool:
+    now_utc = datetime.now(timezone.utc)
+    try:
+        await issued_tokens_col.insert_one({
+            "hash":      token_hash,
+            "kind":      "worker_v1",
+            "used":      True,
+            "used_by":   user_id,
+            "used_at":   now_utc,
+            "expire_at": datetime.fromtimestamp(
+                expiry + Config.WORKER_TOKEN_SKEW_SECONDS + 3600, timezone.utc
+            ),
+        })
+        return True
+    except DuplicateKeyError:
+        return False
+
+
+async def release_worker_token(token_hash: str, user_id: int):
+    try:
+        await issued_tokens_col.delete_one(
+            {"hash": token_hash, "kind": "worker_v1", "used_by": user_id}
+        )
+    except Exception as e:
+        LOGGER.error(f"release_worker_token: {e}", exc_info=True)
+
+
 async def kc_generate_short_id(length=9):
     alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
     b_bytes = os.urandom(length)
@@ -759,14 +852,28 @@ async def start_command_handler(client: Client, message: Message):
         )
         return
 
-    is_short           = bool(re.fullmatch(r'[A-Za-z0-9]{4,20}', token))
-    bot_info           = await bot.get_me()
-    bot_username       = bot_info.username or ""
+    is_worker          = is_worker_token(token)
+    is_short           = (not is_worker) and bool(re.fullmatch(r'[A-Za-z0-9]{4,20}', token))
+    bot_username       = await get_bot_username()
     msg_id_to_send     = None
     token_raw_claim    = None
     post_id_for_log    = None
+    worker_claim       = None
 
-    if is_short:
+    if is_worker:
+        worker_claim = verify_worker_token(token, bot_username)
+        if not worker_claim:
+            await message.reply_text(
+                "⏳ <b>Link expired.</b>\n\nGet a fresh link from the website.",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton(Config.WEBSITE_BUTTON_TEXT, url=Config.WEBSITE_URL)]
+                ]),
+                parse_mode=enums.ParseMode.HTML,
+            )
+            return
+        msg_id_to_send  = worker_claim["message_id"]
+        post_id_for_log = worker_claim["post_id"]
+    elif is_short:
         doc = await resolve_short_token(token, bot_username)
         if not doc:
             await message.reply_text(
@@ -829,6 +936,7 @@ async def start_command_handler(client: Client, message: Message):
     await _send_file_to_user(
         client, message, user_id, user_data,
         msg_id_to_send, token_raw_claim, is_short, post_id_for_log,
+        worker_claim=worker_claim,
     )
 
 
@@ -868,14 +976,30 @@ async def fsub_try_again(client: Client, cb: CallbackQuery):
         {"$unset": {"pending_token": "", "pending_is_short": ""}},
     )
 
-    bot_info     = await bot.get_me()
-    bot_username = bot_info.username or ""
+    bot_username = await get_bot_username()
 
     msg_id_to_send  = None
     token_raw_claim = None
     post_id_for_log = None
+    worker_claim    = None
 
-    if is_short:
+    if is_worker_token(token):
+        is_short     = False
+        worker_claim = verify_worker_token(token, bot_username)
+        if not worker_claim:
+            try:
+                await cb.message.edit_text(
+                    "⏳ <b>Link expired.</b> Get a fresh one from the website.",
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton(Config.WEBSITE_BUTTON_TEXT, url=Config.WEBSITE_URL)]
+                    ]),
+                )
+            except Exception:
+                pass
+            return
+        msg_id_to_send  = worker_claim["message_id"]
+        post_id_for_log = worker_claim["post_id"]
+    elif is_short:
         doc = await resolve_short_token(token, bot_username)
         if not doc:
             try:
@@ -915,6 +1039,7 @@ async def fsub_try_again(client: Client, cb: CallbackQuery):
     await _send_file_to_user(
         client, fake_msg, user_id, user_data,
         msg_id_to_send, token_raw_claim, is_short, post_id_for_log,
+        worker_claim=worker_claim,
     )
 
 
@@ -922,16 +1047,31 @@ async def _send_file_to_user(
     client, message, user_id: int, user_data: dict,
     msg_id_to_send: int, token_raw_claim, is_short: bool,
     post_id_for_log: int | None,
+    worker_claim: dict | None = None,
 ):
     status_msg = await message.reply_text(
         "✅ <b>Verified. Sending file…</b>",
         parse_mode=enums.ParseMode.HTML,
     )
 
+    claimed_worker_hash = None
+    delivered           = False
+
     try:
         protect_default  = SETTINGS.get("protect_content_enabled", True)
         is_whitelisted   = user_data.get("is_whitelisted", False)
         protect_final    = protect_default and not is_whitelisted
+
+        if worker_claim and SETTINGS.get("single_use_tokens", True):
+            if not await claim_worker_token(
+                worker_claim["hash"], user_id, worker_claim["expiry"]
+            ):
+                await status_msg.edit_text(
+                    "❌ <b>Link already used.</b> Get a fresh link.",
+                    parse_mode=enums.ParseMode.HTML,
+                )
+                return
+            claimed_worker_hash = worker_claim["hash"]
 
         sent_file_msg = await client.copy_message(
             chat_id=user_id,
@@ -946,9 +1086,11 @@ async def _send_file_to_user(
             )
             return
 
+        delivered = True
+
         # ── Claim token ───────────────────────────────────────────────────────
         claimed = True
-        if SETTINGS.get("single_use_tokens", True):
+        if SETTINGS.get("single_use_tokens", True) and not worker_claim:
             if is_short:
                 doc_claimed = await claim_and_delete_short_token(token_raw_claim, user_id)
                 if not doc_claimed:
@@ -1070,6 +1212,10 @@ async def _send_file_to_user(
             )
         except Exception:
             pass
+
+    finally:
+        if claimed_worker_hash and not delivered:
+            await release_worker_token(claimed_worker_hash, user_id)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1560,12 +1706,8 @@ routes = web.RouteTableDef()
 
 @routes.get("/", allow_head=True)
 async def root_handler(request):
-    uptime = timedelta(seconds=int(time.time() - start_time))
-    try:
-        me       = await bot.get_me()
-        username = f"@{me.username}"
-    except Exception:
-        username = "Unknown"
+    uptime   = timedelta(seconds=int(time.time() - start_time))
+    username = f"@{BOT_USERNAME}" if BOT_USERNAME else "Starting"
     return web.Response(
         text=f"Bot: {username}\nUptime: {uptime}",
         content_type="text/plain",
@@ -1693,19 +1835,19 @@ async def main_startup_logic():
     start_time = time.time()
     LOGGER.info("Starting Hollywood File Sender Bot v6.0")
 
+    await start_web_server()
+
     await load_settings_from_db()
     await create_db_indices()
 
     try:
         await bot.start()
-        bi = await bot.get_me()
-        LOGGER.info(f"Bot @{bi.username} started successfully.")
+        LOGGER.info(f"Bot @{await get_bot_username()} started successfully.")
     except Exception as e:
         LOGGER.critical(f"Failed to start bot: {e}", exc_info=True)
         sys.exit(1)
 
     asyncio.create_task(auto_delete_task())
-    await start_web_server()
 
     if Config.ADMIN_IDS:
         try:
